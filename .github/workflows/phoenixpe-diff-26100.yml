@@ -99,7 +99,14 @@ jobs:
           } else {
             @(
               "[ExclusionList]",
-              "\`$Recycle.Bin",
+              "\pagefile.sys",
+              "\hiberfil.sys",
+              "\swapfile.sys",
+              "\DumpStack.log",
+              "\DumpStack.log.tmp",
+              "\$Recycle.Bin",
+              "\$WinREAgent",
+              "\Config.Msi",
               "\Documents and Settings",
               "\PerfLogs",
               "\Program Files",
@@ -115,7 +122,10 @@ jobs:
               "\Windows\Microsoft.NET\*",
               "\Windows\Logs\*",
               "\Windows\Temp\*",
-              "\Windows\servicing\*"
+              "\Windows\servicing\*",
+              "\Windows\System32\config\*",
+              "\Windows\System32\winevt\Logs\*",
+              "\Windows\System32\LogFiles\*"
             ) | Set-Content "C:\wimscript.ini" -Encoding ASCII
 
             New-Item -ItemType Directory -Force -Path "C:\VirtualSource\sources" | Out-Null
