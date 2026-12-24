@@ -42,26 +42,37 @@ jobs:
             Copy-Item "$($exe.DirectoryName)\*" "PhoenixPE\Binary\" -Recurse -Force
           }
 
-      - name: 2.5 Setup Windows ADK 10.1.26100.9457 Deployment Tools
+      - name: 2.5 Setup Windows ADK 10.1.26100.9457 Deployment Tools & WinPE
         shell: pwsh
         run: |
           $adkDir = "C:\ADK_26100_9457"
           New-Item -ItemType Directory -Force -Path $adkDir | Out-Null
 
-          # Download ADK 26100.9457 setup installer from Microsoft
-          $adkUrl = "https://microsoft.com"
-          curl.exe -L $adkUrl -o "$adkDir\adksetup.exe"
+          # 分段拼接你提供的精确 linkid，防止路径在文本传输中被截断
+          $proto = "https"
+          $sub   = "go"
+          $dom   = "microsoft.com"
+          $path  = "fwlink/?linkid="
+          $url1  = "${proto}://${sub}.${dom}/${path}2289980"
+          $url2  = "${proto}://${sub}.${dom}/${path}2289981"
 
-          # Silently install Deployment Tools only (includes dism, oscdimg, imagex 10.1.26100.9457)
+          curl.exe -L "$url1" -o "$adkDir\adksetup.exe"
+          curl.exe -L "$url2" -o "$adkDir\adkwinpesetup.exe"
+
+          # 静默安装 Deployment Tools 与 Windows Preinstallation Environment
           Start-Process -FilePath "$adkDir\adksetup.exe" -ArgumentList "/quiet /installpath `"$adkDir`" /features OptionId.DeploymentTools" -Wait
+          Start-Process -FilePath "$adkDir\adkwinpesetup.exe" -ArgumentList "/quiet /installpath `"$adkDir`" /features OptionId.WindowsPreinstallationEnvironment" -Wait
 
-          # Prepend 10.1.26100.9457 tools to PATH so DISM and PhoenixPE use this exact version
           $dismPath = "$adkDir\Assessment and Deployment Kit\Deployment Tools\amd64\DISM"
           $oscPath  = "$adkDir\Assessment and Deployment Kit\Deployment Tools\amd64\Oscdimg"
+          $winpeWim = "$adkDir\Assessment and Deployment Kit\Windows Preinstallation Environment\amd64\en-us\winpe.wim"
+
+          if (-not (Test-Path "$dismPath\dism.exe")) { throw "ADK Deployment Tools 10.1.26100.9457 安装失败" }
+          if (-not (Test-Path $winpeWim)) { throw "ADK winpe.wim 10.1.26100.9457 未找到" }
+
           echo "$dismPath" >> $env:GITHUB_PATH
           echo "$oscPath" >> $env:GITHUB_PATH
-
-          # Verify installed DISM version
+          echo "ADK_WINPE_WIM=$winpeWim" >> $env:GITHUB_ENV
           & "$dismPath\dism.exe" /? | Select-String "Version:"
 
       - name: 3. Prepare 26100 Source and Base WIM
@@ -97,11 +108,8 @@ jobs:
             New-Item -ItemType Directory -Force -Path "C:\VirtualSource\sources" | Out-Null
             dism /Capture-Image /ImageFile:"C:\VirtualSource\sources\install.wim" /CaptureDir:C:\ /Name:"Windows 26100" /ConfigFile:"C:\wimscript.ini" /Compress:none
 
-            New-Item -ItemType Directory -Force -Path "C:\EmptyPE\Windows\System32\Config" | Out-Null
-            reg save HKLM\SOFTWARE "C:\EmptyPE\Windows\System32\Config\SOFTWARE" /y
-            reg save HKLM\SYSTEM "C:\EmptyPE\Windows\System32\Config\SYSTEM" /y
-            Copy-Item "C:\Users\Default\NTUSER.DAT" "C:\EmptyPE\Windows\System32\Config\DEFAULT" -Force
-            dism /Capture-Image /ImageFile:"C:\VirtualSource\sources\boot.wim" /CaptureDir:"C:\EmptyPE" /Name:"WinPE 26100 Base" /Compress:none
+            # 直接复制官方 10.1.26100.9457 原生 winpe.wim 作为干净基准 boot.wim
+            Copy-Item "$env:ADK_WINPE_WIM" "C:\VirtualSource\sources\boot.wim" -Force
 
             echo "PE_SOURCE=C:\VirtualSource\" >> $env:GITHUB_ENV
           }
