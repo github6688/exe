@@ -42,43 +42,39 @@ jobs:
             Copy-Item "$($exe.DirectoryName)\*" "PhoenixPE\Binary\" -Recurse -Force
           }
 
-      - name: 3. 准备 26100 源镜像与干净基准 boot.wim (极速无卡死版)
+      - name: 3. Prepare 26100 Source and Base WIM
         shell: pwsh
         run: |
           if ("${{ inputs.win_iso_url }}" -ne "") {
-            Write-Host "正在下载指定的 26100 ISO..."
             curl.exe -L "${{ inputs.win_iso_url }}" -o "C:\Win26100.iso"
             $mount = Mount-DiskImage -ImagePath "C:\Win26100.iso" -PassThru
             $srcDrive = ($mount | Get-Volume).DriveLetter + ":\"
             echo "PE_SOURCE=$srcDrive" >> $env:GITHUB_ENV
           } else {
-            Write-Host "1/3 生成 DISM 排除列表 (跳过 WinSxS 与非系统目录)..."
-            @"
-[ExclusionList]
-\$Recycle.Bin
-\Documents and Settings
-\PerfLogs
-\Program Files
-\Program Files (x86)
-\ProgramData
-\Recovery
-\System Volume Information
-\Users
-\Windows\WinSxS\*
-\Windows\SoftwareDistribution\*
-\Windows\Installer\*
-\Windows\assembly\*
-\Windows\Microsoft.NET\*
-\Windows\Logs\*
-\Windows\Temp\*
-\Windows\servicing\*
-"@ | Set-Content "C:\wimscript.ini" -Encoding ASCII
+            @(
+              "[ExclusionList]",
+              "\`$Recycle.Bin",
+              "\Documents and Settings",
+              "\PerfLogs",
+              "\Program Files",
+              "\Program Files (x86)",
+              "\ProgramData",
+              "\Recovery",
+              "\System Volume Information",
+              "\Users",
+              "\Windows\WinSxS\*",
+              "\Windows\SoftwareDistribution\*",
+              "\Windows\Installer\*",
+              "\Windows\assembly\*",
+              "\Windows\Microsoft.NET\*",
+              "\Windows\Logs\*",
+              "\Windows\Temp\*",
+              "\Windows\servicing\*"
+            ) | Set-Content "C:\wimscript.ini" -Encoding ASCII
 
-            Write-Host "2/3 极速捕获精简版 26100 install.wim (约 40 秒)..."
             New-Item -ItemType Directory -Force -Path "C:\VirtualSource\sources" | Out-Null
             dism /Capture-Image /ImageFile:"C:\VirtualSource\sources\install.wim" /CaptureDir:C:\ /Name:"Windows 26100" /ConfigFile:"C:\wimscript.ini" /Compress:none
 
-            Write-Host "3/3 生成干净基准 boot.wim..."
             New-Item -ItemType Directory -Force -Path "C:\EmptyPE\Windows\System32\Config" | Out-Null
             reg save HKLM\SOFTWARE "C:\EmptyPE\Windows\System32\Config\SOFTWARE" /y
             reg save HKLM\SYSTEM "C:\EmptyPE\Windows\System32\Config\SYSTEM" /y
