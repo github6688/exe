@@ -178,108 +178,49 @@ jobs:
 
           dism /Unmount-Wim /MountDir:"$baseDir\Mount" /Discard
 
-      - name: 5. 解析并执行 PhoenixPE 核心与桌面任务栏提取规则 (无头直出 Target)
+      - name: 5. 运行原版 PEBakery.exe 自动执行 PhoenixPE 提取 (零硬编码)
         shell: pwsh
         run: |
-          $rootDir   = (Resolve-Path "PhoenixPE").Path
-          $projDir   = "$rootDir\Projects\PhoenixPE"
-          $srcMount  = "D:\PE_Work\SrcMount"
-          $targetDir = "$rootDir\Workbench\PhoenixPE\Target"
+          $rootDir  = (Resolve-Path "PhoenixPE").Path
+          $projDir  = "$rootDir\Projects\PhoenixPE"
+          $projFile = "$projDir\script.project"
 
-          New-Item -ItemType Directory -Force -Path $srcMount, $targetDir | Out-Null
+          # 1. 将 26100 源镜像路径写入 script.project
+          $content = Get-Content $projFile
+          $content = $content -replace '^SourceDir=.*', "SourceDir=$($env:PE_SOURCE)"
+          Set-Content $projFile -Value $content
 
-          # 1. 解压干净的 10.1.26100.9457 boot.wim 到 Target 目录作为提取底座
-          $bootWim = Join-Path $env:PE_SOURCE "sources\boot.wim"
-          dism /Apply-Image /ImageFile:"$bootWim" /Index:1 /ApplyDir:"$targetDir"
-
-          # 2. 只读挂载 26100 install.wim 源镜像
-          $installWim = Join-Path $env:PE_SOURCE "sources\install.wim"
-          dism /Mount-Wim /WimFile:"$installWim" /Index:1 /MountDir:"$srcMount" /ReadOnly
-
-          # 3. 扫描 PhoenixPE 的 Core 与 Shell 脚本，自动提取所有 RequireFile / RequireFileEx 声明的文件与 .mui
-          $scripts = Get-ChildItem -Path "$projDir\Core", "$projDir\Shell" -Filter "*.script" -Recurse |
-                     Where-Object { $_.Name -notlike "*StartAllBack*" -and $_.Name -notlike "*StartIsBack*" }
-
-          foreach ($sc in $scripts) {
-            Write-Host "Parsing PhoenixPE script: $($sc.Name)"
-            $lines = Get-Content $sc.FullName
-            foreach ($line in $lines) {
-              # 匹配 PhoenixPE 的 RequireFile,path\file 或 RequireFileEx,path\file
-              if ($line -match '^\s*(?:RequireFile|RequireFileEx)\s*,\s*([^,\r\n]+)') {
-                $relPath = $matches[1].Trim().Trim('"')
-                $relPath = $relPath -replace '^\\+', '' -replace '%SystemRoot%', 'Windows' -replace '%WindowsDir%', 'Windows'
-                if ($relPath -notmatch '^Windows\\') { $relPath = "Windows\System32\$relPath" }
-
-                $srcFile = Join-Path $srcMount $relPath
-                $dstFile = Join-Path $targetDir $relPath
-
-                if (Test-Path $srcFile) {
-                  New-Item -ItemType Directory -Force -Path (Split-Path $dstFile) | Out-Null
-                  Copy-Item $srcFile $dstFile -Force -ErrorAction SilentlyContinue
-
-                  # 自动提取同级语言文件夹下的 .mui 资源 (zh-CN / en-US)
-                  $fileName = Split-Path $srcFile -Leaf
-                  $parentDir = Split-Path $srcFile -Parent
-                  $dstParent = Split-Path $dstFile -Parent
-                  foreach ($lang in @("zh-CN", "en-US")) {
-                    $muiSrc = Join-Path $parentDir "$lang\$fileName.mui"
-                    if (Test-Path $muiSrc) {
-                      $muiDstDir = Join-Path $dstParent $lang
-                      New-Item -ItemType Directory -Force -Path $muiDstDir | Out-Null
-                      Copy-Item $muiSrc $muiDstDir -Force -ErrorAction SilentlyContinue
-                    }
-                  }
-                }
-              }
+          # 2. 取消第三方 Apps 与 Finalize 打包（保留 Target 解压目录供第 6 步对比）
+          foreach ($dir in @("Apps", "Finalize")) {
+            Get-ChildItem -Path "$projDir\$dir" -Filter "*.script" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+              (Get-Content $_.FullName) -replace '^Selected=True', 'Selected=False' | Set-Content $_.FullName
             }
           }
 
-          # 4. 补全 26100 完整桌面与任务栏必选核心文件及视觉主题 (防止脚本变量路径遗漏)
-          $coreShellFiles = @(
-            "Windows\explorer.exe",
-            "Windows\System32\ExplorerFrame.dll", "Windows\System32\shdocvw.dll", "Windows\System32\shell32.dll",
-            "Windows\System32\dui70.dll", "Windows\System32\duser.dll", "Windows\System32\uxtheme.dll",
-            "Windows\System32\dwmapi.dll", "Windows\System32\gdiplus.dll", "Windows\System32\comctl32.dll",
-            "Windows\System32\propsys.dll", "Windows\System32\stobject.dll", "Windows\System32\appresolver.dll",
-            "Windows\System32\twinui.dll", "Windows\System32\twinui.pcshell.dll", "Windows\System32\actxprxy.dll",
-            "Windows\System32\CoreMessaging.dll", "Windows\System32\CoreUIComponents.dll", "Windows\System32\WinTypes.dll",
-            "Windows\System32\SndVol.exe", "Windows\System32\taskmgr.exe"
-          )
-          foreach ($f in $coreShellFiles) {
-            $s = Join-Path $srcMount $f
-            $d = Join-Path $targetDir $f
-            if (Test-Path $s) {
-              New-Item -ItemType Directory -Force -Path (Split-Path $d) | Out-Null
-              Copy-Item $s $d -Force -ErrorAction SilentlyContinue
-            }
-          }
-          if (Test-Path "$srcMount\Windows\Resources\Themes\aero") {
-            Copy-Item "$srcMount\Windows\Resources\Themes\aero" "$targetDir\Windows\Resources\Themes\" -Recurse -Force -ErrorAction SilentlyContinue
+          # 3. 禁用 StartAllBack（保留纯净 Explorer 底座以便配合你的 LegacyDesk.dll）
+          Get-ChildItem -Path "$projDir\Shell" -Filter "*StartAllBack*.script" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+            (Get-Content $_.FullName) -replace '^Selected=True', 'Selected=False' | Set-Content $_.FullName
           }
 
-          # 5. 挂载目标离线注册表并写入 PhoenixPE 的桌面外壳基础配置
-          reg load HKLM\PE_SOFT "$targetDir\Windows\System32\Config\SOFTWARE"
-          reg load HKLM\PE_USER "$targetDir\Windows\System32\Config\DEFAULT"
+          # 4. 安装 .NET 6.0 Desktop Runtime
+          choco install dotnet-6.0-desktopruntime -y --no-progress
+          $env:DOTNET_ROLL_FORWARD = "Major"
 
-          # 导出源系统的 Explorer、Classes(Folder/Directory/Drive/lnkfile) 与此电脑 CLSID 写入目标 PE
-          reg export "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer" "D:\PE_Work\exp_hklm.reg" /y
-          reg export "HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer" "D:\PE_Work\exp_hkcu.reg" /y
-          reg export "HKLM\SOFTWARE\Classes\CLSID\{20D04FE0-3AEA-1069-A2D8-08002B30309D}" "D:\PE_Work\thispc.reg" /y
+          # 5. 使用正确绝对路径调用原版 PEBakery.exe 执行全自动提取
+          $peBakery = "$rootDir\Binary\PEBakery.exe"
+          Write-Host "Executing native PEBakery build on: $projFile"
+          $proc = Start-Process -FilePath $peBakery -ArgumentList "/build /project=`"$projFile`" /close" -WorkingDirectory $rootDir -PassThru
 
-          foreach ($rf in @("D:\PE_Work\exp_hklm.reg", "D:\PE_Work\exp_hkcu.reg", "D:\PE_Work\thispc.reg")) {
-            $c = Get-Content $rf -Raw -Encoding Unicode
-            $c = $c -replace 'HKEY_LOCAL_MACHINE\\SOFTWARE', 'HKEY_LOCAL_MACHINE\PE_SOFT'
-            $c = $c -replace 'HKEY_CURRENT_USER', 'HKEY_LOCAL_MACHINE\PE_USER'
-            $c = $c -replace 'C:\\\\Windows', 'X:\\\\Windows'
-            Set-Content $rf -Value $c -Encoding Unicode
-            reg import $rf | Out-Null
+          if (-not $proc.WaitForExit(360000)) {
+            Write-Host "[警告] PEBakery 运行超时，正在结束进程..."
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
           }
 
-          reg unload HKLM\PE_SOFT
-          reg unload HKLM\PE_USER
-
-          # 6. 卸载源 install.wim
-          dism /Unmount-Wim /MountDir:"$srcMount" /Discard
+          # 打印构建日志与输出目录，确认提取结果
+          Get-ChildItem "$rootDir\Logs" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+            Write-Host "Log file: $($_.FullName)"
+          }
+          Get-ChildItem "$rootDir\Workbench" -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object FullName
 
       - name: 6. 执行全量对比：提取增删改替换文件、三大注册表差异报告与增量 .reg
         shell: pwsh
