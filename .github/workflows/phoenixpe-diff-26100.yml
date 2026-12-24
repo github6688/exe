@@ -45,8 +45,9 @@ jobs:
       - name: 2.5 Setup Windows ADK 10.1.26100.9457 Deployment Tools & WinPE
         shell: pwsh
         run: |
-          $adkDir = "C:\ADK_26100_9457"
-          New-Item -ItemType Directory -Force -Path $adkDir | Out-Null
+          $adkDir    = "C:\ADK_26100_9457"
+          $layoutDir = "C:\ADK_Layout"
+          New-Item -ItemType Directory -Force -Path $adkDir, "$layoutDir\adk", "$layoutDir\winpe" | Out-Null
 
           $proto = "https"
           $sub   = "go"
@@ -58,43 +59,36 @@ jobs:
           curl.exe -L "$url1" -o "$adkDir\adksetup.exe"
           curl.exe -L "$url2" -o "$adkDir\adkwinpesetup.exe"
 
-          # 1. 若云端 runner 已预装同代 ADK，先静默卸载以避免 /installpath 被忽略
-          $existingAdk = Get-ItemProperty "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue |
-                         Where-Object { $_.DisplayName -like "Windows Assessment and Deployment Kit*" -and $_.BundleCachePath }
-          foreach ($item in $existingAdk) {
-            if (Test-Path $item.BundleCachePath) {
-              Write-Host "Uninstalling pre-installed ADK: $($item.DisplayName)..."
-              Start-Process -FilePath $item.BundleCachePath -ArgumentList "/uninstall /quiet" -Wait
-            }
+          # 1. 使用 /layout 离线下载 10.1.26100.9457 精确版本的 MSI 安装包
+          Write-Host "Downloading ADK 10.1.26100.9457 Deployment Tools layout..."
+          Start-Process -FilePath "$adkDir\adksetup.exe" -ArgumentList "/quiet /layout `"$layoutDir\adk`" /features OptionId.DeploymentTools" -Wait
+
+          Write-Host "Downloading ADK 10.1.26100.9457 WinPE Add-on layout..."
+          Start-Process -FilePath "$adkDir\adkwinpesetup.exe" -ArgumentList "/quiet /layout `"$layoutDir\winpe`" /features OptionId.WindowsPreinstallationEnvironment" -Wait
+
+          # 2. 直接用 msiexec 安装所有下载到的 10.1.26100.9457 MSI 包到指定目录 (绕开 Bundle 状态冲突)
+          $msis = Get-ChildItem -Path $layoutDir -Filter "*.msi" -Recurse
+          if ($msis.Count -eq 0) {
+            throw "未下载到任何 10.1.26100.9457 MSI 安装包"
           }
-
-          # 2. 加上 /ceip off 参数静默安装 10.1.26100.9457 部署工具与 WinPE 附加组件
-          Write-Host "Installing ADK 10.1.26100.9457 Deployment Tools..."
-          $p1 = Start-Process -FilePath "$adkDir\adksetup.exe" -ArgumentList "/quiet /ceip off /norestart /log `"$adkDir\adk.log`" /installpath `"$adkDir`" /features OptionId.DeploymentTools" -Wait -PassThru
-          Write-Host "adksetup exit code: $($p1.ExitCode)"
-
-          Write-Host "Installing ADK 10.1.26100.9457 WinPE Add-on..."
-          $p2 = Start-Process -FilePath "$adkDir\adkwinpesetup.exe" -ArgumentList "/quiet /ceip off /norestart /log `"$adkDir\winpe.log`" /installpath `"$adkDir`" /features OptionId.WindowsPreinstallationEnvironment" -Wait -PassThru
-          Write-Host "adkwinpesetup exit code: $($p2.ExitCode)"
+          foreach ($msi in $msis) {
+            Write-Host "Installing MSI: $($msi.Name)..."
+            Start-Process -FilePath "msiexec.exe" -ArgumentList "/i `"$($msi.FullName)`" /qn /norestart KITSROOT=`"$adkDir\Assessment and Deployment Kit\`" SKIP_EULA=1" -Wait
+          }
 
           $dismPath = "$adkDir\Assessment and Deployment Kit\Deployment Tools\amd64\DISM"
           $oscPath  = "$adkDir\Assessment and Deployment Kit\Deployment Tools\amd64\Oscdimg"
           $winpeWim = "$adkDir\Assessment and Deployment Kit\Windows Preinstallation Environment\amd64\en-us\winpe.wim"
 
-          if (-not (Test-Path "$dismPath\dism.exe")) {
-            if (Test-Path "$adkDir\adk.log") { Get-Content "$adkDir\adk.log" -Tail 40 }
-            throw "ADK Deployment Tools 10.1.26100.9457 安装失败"
-          }
-          if (-not (Test-Path $winpeWim)) {
-            if (Test-Path "$adkDir\winpe.log") { Get-Content "$adkDir\winpe.log" -Tail 40 }
-            throw "ADK winpe.wim 10.1.26100.9457 未找到"
-          }
+          if (-not (Test-Path "$dismPath\dism.exe")) { throw "ADK Deployment Tools 10.1.26100.9457 安装失败" }
+          if (-not (Test-Path $winpeWim)) { throw "ADK winpe.wim 10.1.26100.9457 未找到" }
 
           echo "$dismPath" >> $env:GITHUB_PATH
           echo "$oscPath" >> $env:GITHUB_PATH
           echo "ADK_WINPE_WIM=$winpeWim" >> $env:GITHUB_ENV
 
-          & "$dismPath\dism.exe" /? | Select-String "Version:"
+          $ver = (Get-Item "$dismPath\dism.exe").VersionInfo.FileVersion
+          Write-Host "Exact Installed DISM Version: $ver"
 
       - name: 3. Prepare 26100 Source and Base WIM
         shell: pwsh
