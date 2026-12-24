@@ -42,6 +42,28 @@ jobs:
             Copy-Item "$($exe.DirectoryName)\*" "PhoenixPE\Binary\" -Recurse -Force
           }
 
+      - name: 2.5 Setup Windows ADK 10.1.26100.9457 Deployment Tools
+        shell: pwsh
+        run: |
+          $adkDir = "C:\ADK_26100_9457"
+          New-Item -ItemType Directory -Force -Path $adkDir | Out-Null
+
+          # Download ADK 26100.9457 setup installer from Microsoft
+          $adkUrl = "https://microsoft.com"
+          curl.exe -L $adkUrl -o "$adkDir\adksetup.exe"
+
+          # Silently install Deployment Tools only (includes dism, oscdimg, imagex 10.1.26100.9457)
+          Start-Process -FilePath "$adkDir\adksetup.exe" -ArgumentList "/quiet /installpath `"$adkDir`" /features OptionId.DeploymentTools" -Wait
+
+          # Prepend 10.1.26100.9457 tools to PATH so DISM and PhoenixPE use this exact version
+          $dismPath = "$adkDir\Assessment and Deployment Kit\Deployment Tools\amd64\DISM"
+          $oscPath  = "$adkDir\Assessment and Deployment Kit\Deployment Tools\amd64\Oscdimg"
+          echo "$dismPath" >> $env:GITHUB_PATH
+          echo "$oscPath" >> $env:GITHUB_PATH
+
+          # Verify installed DISM version
+          & "$dismPath\dism.exe" /? | Select-String "Version:"
+
       - name: 3. Prepare 26100 Source and Base WIM
         shell: pwsh
         run: |
