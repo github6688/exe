@@ -199,6 +199,12 @@ jobs:
           $content = $content -replace '^SourceDir=.*', "SourceDir=$($env:PE_SOURCE)"
           Set-Content $projFile -Value $content
 
+          # 同步写入 PEBakery.ini 中的 SourceDir
+          $iniFile = "$rootDir\PEBakery.ini"
+          if (Test-Path $iniFile) {
+            (Get-Content $iniFile) -replace '^SourceDir=.*', "SourceDir=$($env:PE_SOURCE)" | Set-Content $iniFile
+          }
+
           # 取消所有第三方 Apps
           Get-ChildItem -Path "$projDir\Apps" -Filter "*.script" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
             (Get-Content $_.FullName) -replace '^Selected=True', 'Selected=False' | Set-Content $_.FullName
@@ -216,14 +222,18 @@ jobs:
           choco install dotnet-6.0-desktopruntime -y --no-progress
           $env:DOTNET_ROLL_FORWARD = "Major"
 
-          # 使用 PEBakery 官方标准无头构建参数 (/run /baseDir=... /project=...)
-          $peBakery = "$rootDir\Binary\PEBakery.exe"
-          & $peBakery /?
-          & $peBakery /run /baseDir="$rootDir" /project="PhoenixPE"
+          # 使用 Start-Process -Wait 同步等待无头构建完成
+          $launcher  = "$rootDir\Binary\PEBakeryLauncher.exe"
+          $peBakery  = "$rootDir\Binary\PEBakery.exe"
+          $targetExe = if (Test-Path $launcher) { $launcher } else { $peBakery }
 
-          # 检查输出目录并打印 Workbench 实际目录结构
+          Write-Host "Starting build with: $targetExe"
+          Start-Process -FilePath $targetExe -ArgumentList "/build /project=`"PhoenixPE`" /baseDir=`"$rootDir`" /close" -WorkingDirectory $rootDir -Wait
+
+          # 检查输出目录并打印 Workbench 与 Logs 实际目录结构
           Write-Host "Listing Workbench contents:"
           Get-ChildItem "$rootDir\Workbench" -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object FullName
+          Get-ChildItem "$rootDir\Logs" -ErrorAction SilentlyContinue | Select-Object FullName
 
       - name: 6. 执行全量对比：提取增删改替换文件、三大注册表差异报告与增量 .reg
         shell: pwsh
