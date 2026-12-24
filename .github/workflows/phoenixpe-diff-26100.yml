@@ -68,13 +68,13 @@ jobs:
             }
           }
 
-          # 2. 静默安装指定版本 10.1.26100.9457 部署工具与 WinPE 附加组件
+          # 2. 加上 /ceip off 参数静默安装 10.1.26100.9457 部署工具与 WinPE 附加组件
           Write-Host "Installing ADK 10.1.26100.9457 Deployment Tools..."
-          $p1 = Start-Process -FilePath "$adkDir\adksetup.exe" -ArgumentList "/quiet /norestart /log `"$adkDir\adk.log`" /installpath `"$adkDir`" /features OptionId.DeploymentTools" -Wait -PassThru
+          $p1 = Start-Process -FilePath "$adkDir\adksetup.exe" -ArgumentList "/quiet /ceip off /norestart /log `"$adkDir\adk.log`" /installpath `"$adkDir`" /features OptionId.DeploymentTools" -Wait -PassThru
           Write-Host "adksetup exit code: $($p1.ExitCode)"
 
           Write-Host "Installing ADK 10.1.26100.9457 WinPE Add-on..."
-          $p2 = Start-Process -FilePath "$adkDir\adkwinpesetup.exe" -ArgumentList "/quiet /norestart /log `"$adkDir\winpe.log`" /installpath `"$adkDir`" /features OptionId.WindowsPreinstallationEnvironment" -Wait -PassThru
+          $p2 = Start-Process -FilePath "$adkDir\adkwinpesetup.exe" -ArgumentList "/quiet /ceip off /norestart /log `"$adkDir\winpe.log`" /installpath `"$adkDir`" /features OptionId.WindowsPreinstallationEnvironment" -Wait -PassThru
           Write-Host "adkwinpesetup exit code: $($p2.ExitCode)"
 
           $dismPath = "$adkDir\Assessment and Deployment Kit\Deployment Tools\amd64\DISM"
