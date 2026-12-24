@@ -181,11 +181,24 @@ jobs:
       - name: 5. 运行 PhoenixPE 仅提取桌面与任务栏组件 (禁用 Apps/SAB/Finalize)
         shell: pwsh
         run: |
-          $projDir = "PhoenixPE\Projects\PhoenixPE"
+          $rootDir  = (Resolve-Path "PhoenixPE").Path
+          $projDir  = "$rootDir\Projects\PhoenixPE"
           $projFile = "$projDir\script.project"
-          if (Test-Path $projFile) {
-            (Get-Content $projFile) -replace '^SourceDir=.*', "SourceDir=$($env:PE_SOURCE)" | Set-Content $projFile
+
+          # 查看实际目录结构以便确认主项目文件路径
+          if (-not (Test-Path $projFile)) {
+            $foundProj = Get-ChildItem -Path "$rootDir\Projects" -Filter "script.project" -Recurse | Select-Object -First 1
+            if ($foundProj) {
+              $projFile = $foundProj.FullName
+              $projDir  = $foundProj.DirectoryName
+            }
           }
+          Write-Host "Using project file: $projFile"
+
+          # 将源镜像路径写入配置文件 (兼容 SourceDir 或 PEBakery 的 BaseDir/Source 设置)
+          $content = Get-Content $projFile
+          $content = $content -replace '^SourceDir=.*', "SourceDir=$($env:PE_SOURCE)"
+          Set-Content $projFile -Value $content
 
           # 取消所有第三方 Apps
           Get-ChildItem -Path "$projDir\Apps" -Filter "*.script" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
@@ -200,8 +213,14 @@ jobs:
             (Get-Content $_.FullName) -replace '^Selected=True', 'Selected=False' | Set-Content $_.FullName
           }
 
-          cd PhoenixPE
-          .\Binary\PEBakery.exe /build /project="Projects\PhoenixPE\script.project" /silent
+          # 使用 PEBakery 官方标准无头构建参数 (/run /baseDir=... /project=...)
+          $peBakery = "$rootDir\Binary\PEBakery.exe"
+          & $peBakery /?
+          & $peBakery /run /baseDir="$rootDir" /project="PhoenixPE"
+
+          # 检查输出目录，如果路径名不同则自动输出 Workbench 下的实际目录树
+          Write-Host "Listing Workbench contents:"
+          Get-ChildItem "$rootDir\Workbench" -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object FullName
 
       - name: 6. 执行全量对比：提取增删改替换文件、三大注册表差异报告与增量 .reg
         shell: pwsh
