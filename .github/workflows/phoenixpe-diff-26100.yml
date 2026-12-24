@@ -48,7 +48,6 @@ jobs:
           $adkDir = "C:\ADK_26100_9457"
           New-Item -ItemType Directory -Force -Path $adkDir | Out-Null
 
-          # 分段拼接你提供的精确 linkid，防止路径在文本传输中被截断
           $proto = "https"
           $sub   = "go"
           $dom   = "microsoft.com"
@@ -59,20 +58,42 @@ jobs:
           curl.exe -L "$url1" -o "$adkDir\adksetup.exe"
           curl.exe -L "$url2" -o "$adkDir\adkwinpesetup.exe"
 
-          # 静默安装 Deployment Tools 与 Windows Preinstallation Environment
-          Start-Process -FilePath "$adkDir\adksetup.exe" -ArgumentList "/quiet /installpath `"$adkDir`" /features OptionId.DeploymentTools" -Wait
-          Start-Process -FilePath "$adkDir\adkwinpesetup.exe" -ArgumentList "/quiet /installpath `"$adkDir`" /features OptionId.WindowsPreinstallationEnvironment" -Wait
+          # 1. 若云端 runner 已预装同代 ADK，先静默卸载以避免 /installpath 被忽略
+          $existingAdk = Get-ItemProperty "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue |
+                         Where-Object { $_.DisplayName -like "Windows Assessment and Deployment Kit*" -and $_.BundleCachePath }
+          foreach ($item in $existingAdk) {
+            if (Test-Path $item.BundleCachePath) {
+              Write-Host "Uninstalling pre-installed ADK: $($item.DisplayName)..."
+              Start-Process -FilePath $item.BundleCachePath -ArgumentList "/uninstall /quiet" -Wait
+            }
+          }
+
+          # 2. 静默安装指定版本 10.1.26100.9457 部署工具与 WinPE 附加组件
+          Write-Host "Installing ADK 10.1.26100.9457 Deployment Tools..."
+          $p1 = Start-Process -FilePath "$adkDir\adksetup.exe" -ArgumentList "/quiet /norestart /log `"$adkDir\adk.log`" /installpath `"$adkDir`" /features OptionId.DeploymentTools" -Wait -PassThru
+          Write-Host "adksetup exit code: $($p1.ExitCode)"
+
+          Write-Host "Installing ADK 10.1.26100.9457 WinPE Add-on..."
+          $p2 = Start-Process -FilePath "$adkDir\adkwinpesetup.exe" -ArgumentList "/quiet /norestart /log `"$adkDir\winpe.log`" /installpath `"$adkDir`" /features OptionId.WindowsPreinstallationEnvironment" -Wait -PassThru
+          Write-Host "adkwinpesetup exit code: $($p2.ExitCode)"
 
           $dismPath = "$adkDir\Assessment and Deployment Kit\Deployment Tools\amd64\DISM"
           $oscPath  = "$adkDir\Assessment and Deployment Kit\Deployment Tools\amd64\Oscdimg"
           $winpeWim = "$adkDir\Assessment and Deployment Kit\Windows Preinstallation Environment\amd64\en-us\winpe.wim"
 
-          if (-not (Test-Path "$dismPath\dism.exe")) { throw "ADK Deployment Tools 10.1.26100.9457 安装失败" }
-          if (-not (Test-Path $winpeWim)) { throw "ADK winpe.wim 10.1.26100.9457 未找到" }
+          if (-not (Test-Path "$dismPath\dism.exe")) {
+            if (Test-Path "$adkDir\adk.log") { Get-Content "$adkDir\adk.log" -Tail 40 }
+            throw "ADK Deployment Tools 10.1.26100.9457 安装失败"
+          }
+          if (-not (Test-Path $winpeWim)) {
+            if (Test-Path "$adkDir\winpe.log") { Get-Content "$adkDir\winpe.log" -Tail 40 }
+            throw "ADK winpe.wim 10.1.26100.9457 未找到"
+          }
 
           echo "$dismPath" >> $env:GITHUB_PATH
           echo "$oscPath" >> $env:GITHUB_PATH
           echo "ADK_WINPE_WIM=$winpeWim" >> $env:GITHUB_ENV
+
           & "$dismPath\dism.exe" /? | Select-String "Version:"
 
       - name: 3. Prepare 26100 Source and Base WIM
