@@ -185,7 +185,6 @@ jobs:
           $projDir  = "$rootDir\Projects\PhoenixPE"
           $projFile = "$projDir\script.project"
 
-          # 查看实际目录结构以便确认主项目文件路径
           if (-not (Test-Path $projFile)) {
             $foundProj = Get-ChildItem -Path "$rootDir\Projects" -Filter "script.project" -Recurse | Select-Object -First 1
             if ($foundProj) {
@@ -195,7 +194,7 @@ jobs:
           }
           Write-Host "Using project file: $projFile"
 
-          # 将源镜像路径写入配置文件 (兼容 SourceDir 或 PEBakery 的 BaseDir/Source 设置)
+          # 写入 26100 源镜像路径
           $content = Get-Content $projFile
           $content = $content -replace '^SourceDir=.*', "SourceDir=$($env:PE_SOURCE)"
           Set-Content $projFile -Value $content
@@ -213,12 +212,16 @@ jobs:
             (Get-Content $_.FullName) -replace '^Selected=True', 'Selected=False' | Set-Content $_.FullName
           }
 
+          # 安装 .NET 6.0 Desktop Runtime 并允许前滚兼容，解决 PEBakery 启动依赖报错
+          choco install dotnet-6.0-desktopruntime -y --no-progress
+          $env:DOTNET_ROLL_FORWARD = "Major"
+
           # 使用 PEBakery 官方标准无头构建参数 (/run /baseDir=... /project=...)
           $peBakery = "$rootDir\Binary\PEBakery.exe"
           & $peBakery /?
           & $peBakery /run /baseDir="$rootDir" /project="PhoenixPE"
 
-          # 检查输出目录，如果路径名不同则自动输出 Workbench 下的实际目录树
+          # 检查输出目录并打印 Workbench 实际目录结构
           Write-Host "Listing Workbench contents:"
           Get-ChildItem "$rootDir\Workbench" -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object FullName
 
