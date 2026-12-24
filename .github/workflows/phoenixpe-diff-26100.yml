@@ -190,33 +190,46 @@ jobs:
           $content = $content -replace '^SourceDir=.*', "SourceDir=$($env:PE_SOURCE)"
           Set-Content $projFile -Value $content
 
-          # 2. 仅取消第三方软件 (Apps) 与最终打包 (Finalize)，完整保留 PhoenixPE 原生 Shell 默认设置
+          # 2. 预生成 PEBakery.ini 跳过首次启动初始化向导弹窗 (使用缩进数组防止 YAML 报错)
+          @(
+            "[General]",
+            "EngineVersion=1.0.0",
+            "BaseDir=$rootDir",
+            "DefaultProject=PhoenixPE",
+            "AutoCompact=False",
+            "",
+            "[Project]",
+            "SourceDir=$($env:PE_SOURCE)"
+          ) | Set-Content "$rootDir\PEBakery.ini" -Encoding UTF8
+
+          # 3. 仅取消第三方软件 (Apps) 与最终打包 (Finalize)，完整保留 PhoenixPE 原生 Shell 默认设置
           foreach ($dir in @("Apps", "Finalize")) {
             Get-ChildItem -Path "$projDir\$dir" -Filter "*.script" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
               (Get-Content $_.FullName) -replace '^Selected=True', 'Selected=False' | Set-Content $_.FullName
             }
           }
 
-          # 3. 安装 .NET 6.0 Desktop Runtime
+          # 4. 安装 .NET 6.0 Desktop Runtime
           choco install dotnet-6.0-desktopruntime -y --no-progress
           $env:DOTNET_ROLL_FORWARD = "Major"
 
-          # 4. 使用正确绝对路径调用原版 PEBakery.exe 执行全自动提取
+          # 5. 传入标准项目名 (/project="PhoenixPE") 执行自动构建
           $peBakery = "$rootDir\Binary\PEBakery.exe"
-          Write-Host "Executing native PEBakery build on: $projFile"
-          $proc = Start-Process -FilePath $peBakery -ArgumentList "/build /project=`"$projFile`" /close" -WorkingDirectory $rootDir -PassThru
+          Write-Host "Executing native PEBakery build for project: PhoenixPE"
+          $proc = Start-Process -FilePath $peBakery -ArgumentList "/build /project=`"PhoenixPE`" /baseDir=`"$rootDir`" /close" -WorkingDirectory $rootDir -PassThru
 
           if (-not $proc.WaitForExit(360000)) {
             Write-Host "[警告] PEBakery 运行超时，正在结束进程..."
             Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
           }
 
-          # 打印构建日志与输出目录，确认提取结果
-          Get-ChildItem "$rootDir\Logs" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
-            Write-Host "Log file: $($_.FullName)"
+          # 打印构建日志内容与 Workbench 目录
+          Get-ChildItem "$rootDir\Logs" -Filter "*.txt" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+            Write-Host "=== Log: $($_.Name) ==="
+            Get-Content $_.FullName -Tail 30
           }
           Get-ChildItem "$rootDir\Workbench" -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object FullName
-
+      
       - name: 6. 执行全量对比：提取增删改替换文件、三大注册表差异报告与增量 .reg
         shell: pwsh
         run: |
