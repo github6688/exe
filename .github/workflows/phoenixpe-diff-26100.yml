@@ -92,8 +92,8 @@ jobs:
         shell: pwsh
         run: |
           if ("${{ inputs.win_iso_url }}" -ne "") {
-            curl.exe -L "${{ inputs.win_iso_url }}" -o "C:\Win26100.iso"
-            $mount = Mount-DiskImage -ImagePath "C:\Win26100.iso" -PassThru
+            curl.exe -L "${{ inputs.win_iso_url }}" -o "D:\Win26100.iso"
+            $mount = Mount-DiskImage -ImagePath "D:\Win26100.iso" -PassThru
             $srcDrive = ($mount | Get-Volume).DriveLetter + ":\"
             echo "PE_SOURCE=$srcDrive" >> $env:GITHUB_ENV
           } else {
@@ -115,6 +115,7 @@ jobs:
               "\System Volume Information",
               "\Users",
               "\Windows\WinSxS\*",
+              "\Windows\SysWOW64\*",
               "\Windows\SoftwareDistribution\*",
               "\Windows\Installer\*",
               "\Windows\assembly\*",
@@ -122,31 +123,30 @@ jobs:
               "\Windows\Logs\*",
               "\Windows\Temp\*",
               "\Windows\servicing\*"
-            ) | Set-Content "C:\wimscript.ini" -Encoding ASCII
+            ) | Set-Content "D:\wimscript.ini" -Encoding ASCII
 
-            New-Item -ItemType Directory -Force -Path "C:\VirtualSource\sources" | Out-Null
+            # 将输出目录放在空间充足的 D:\ 盘，并启用 /Compress:fast 压缩
+            New-Item -ItemType Directory -Force -Path "D:\VirtualSource\sources" | Out-Null
 
-            # 使用 PowerShell 7 原生 CIM 接口创建只读卷影副本
             Start-Service -Name VSS -ErrorAction SilentlyContinue
             $vss = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{ Volume = "C:\"; Context = "ClientAccessible" }
             $shadow = Get-CimInstance -ClassName Win32_ShadowCopy -Filter "ID='$($vss.ShadowID)'"
             $shadowPath = $shadow.DeviceObject + "\"
-            cmd /c "mklink /d C:\ShadowC `"$shadowPath`""
+            cmd /c "mklink /d D:\ShadowC `"$shadowPath`""
 
-            dism /Capture-Image /ImageFile:"C:\VirtualSource\sources\install.wim" /CaptureDir:"C:\ShadowC" /Name:"Windows 26100" /ConfigFile:"C:\wimscript.ini" /Compress:none
+            dism /Capture-Image /ImageFile:"D:\VirtualSource\sources\install.wim" /CaptureDir:"D:\ShadowC" /Name:"Windows 26100" /ConfigFile:"D:\wimscript.ini" /Compress:fast
             if ($LASTEXITCODE -ne 0) {
               Get-Content "C:\Windows\Logs\DISM\dism.log" -Tail 20
               throw "DISM Capture failed with exit code $LASTEXITCODE"
             }
 
-            # 清理卷影副本链接与快照
-            cmd /c "rmdir C:\ShadowC"
+            cmd /c "rmdir D:\ShadowC"
             Remove-CimInstance -InputObject $shadow
 
             # 直接复制官方 10.1.26100.9457 原生 winpe.wim 作为干净基准 boot.wim
-            Copy-Item "$env:ADK_WINPE_WIM" "C:\VirtualSource\sources\boot.wim" -Force
+            Copy-Item "$env:ADK_WINPE_WIM" "D:\VirtualSource\sources\boot.wim" -Force
 
-            echo "PE_SOURCE=C:\VirtualSource\" >> $env:GITHUB_ENV
+            echo "PE_SOURCE=D:\VirtualSource\" >> $env:GITHUB_ENV
           }
 
       - name: 4. 录制原始干净 WinPE 基线快照 (文件列表与原始注册表)
