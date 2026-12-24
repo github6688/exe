@@ -14,34 +14,60 @@ jobs:
     runs-on: windows-2025 # 固定使用 Build 26100 环境
 
     steps:
-      - name: 1. 拉取 PhoenixPE 官方源码与 PEBakery 引擎
+      - name: 1. 拉取 PhoenixPE 官方源码
         uses: actions/checkout@v4
         with:
           repository: PhoenixPE/PhoenixPE
           path: PhoenixPE
 
-      - name: 2. 部署 PEBakery 引擎
+      - name: 2. 使用 GitHub CLI 部署 PEBakery 引擎
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $release = Invoke-RestMethod -Uri "https://github.com"
-          $asset = $release.assets | Where-Object { $_.name -like "*x64*.zip" -or $_.name -like "*.7z" } | Select-Object -First 1
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "pebakery.archive"
-          7z x pebakery.archive -o"PhoenixPE\Binary" -y
+          New-Item -ItemType Directory -Force -Path "PhoenixPE\Binary" | Out-Null
+          gh release download -R pebakery/pebakery -p "*x64*.zip" -p "*.7z" -D "PhoenixPE\Binary"
+          $archive = Get-ChildItem -Path "PhoenixPE\Binary" -Include "*.zip","*.7z" -Recurse | Select-Object -First 1
+          if (-not $archive) {
+            throw "未下载到 PEBakery 发行版压缩包"
+          }
+          7z x $archive.FullName -o"PhoenixPE\Binary" -y
+
+          # 自动定位解压后的 PEBakery.exe，防止多一层子文件夹导致找不到路径
+          $exe = Get-ChildItem -Path "PhoenixPE\Binary" -Filter "PEBakery.exe" -Recurse | Select-Object -First 1
+          if (-not $exe) {
+            throw "解压后未找到 PEBakery.exe"
+          }
+          if ($exe.DirectoryName -ne (Resolve-Path "PhoenixPE\Binary").Path) {
+            Copy-Item "$($exe.DirectoryName)\*" "PhoenixPE\Binary\" -Recurse -Force
+          }
 
       - name: 3. 准备 26100 源镜像与干净基准 boot.wim
         shell: pwsh
         run: |
           if ("${{ inputs.win_iso_url }}" -ne "") {
+            Write-Host "正在下载指定的 26100 ISO..."
             curl.exe -L "${{ inputs.win_iso_url }}" -o "C:\Win26100.iso"
             $mount = Mount-DiskImage -ImagePath "C:\Win26100.iso" -PassThru
             $srcDrive = ($mount | Get-Volume).DriveLetter + ":\"
             echo "PE_SOURCE=$srcDrive" >> $env:GITHUB_ENV
           } else {
+            Write-Host "正在安装简体中文包并构建云端 26100 虚拟源..."
             Install-Language -Language zh-CN -ExcludeFeatures
             New-Item -ItemType Directory -Force -Path "C:\VirtualSource\sources" | Out-Null
             dism /Capture-Image /ImageFile:"C:\VirtualSource\sources\install.wim" /CaptureDir:C:\Windows /Name:"Windows 26100" /Compress:fast
-            $winre = Get-ChildItem -Path C:\ -Filter "winre.wim" -Recurse -Force -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($winre) { Copy-Item $winre.FullName "C:\VirtualSource\sources\boot.wim" -Force }
+
+            # 查找或生成基础 boot.wim
+            $winre = Get-ChildItem -Path "C:\Windows\System32\Recovery" -Filter "winre.wim" -Force -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($winre) {
+              Copy-Item $winre.FullName "C:\VirtualSource\sources\boot.wim" -Force
+            } else {
+              New-Item -ItemType Directory -Force -Path "C:\EmptyPE\Windows\System32\Config" | Out-Null
+              reg save HKLM\SOFTWARE "C:\EmptyPE\Windows\System32\Config\SOFTWARE" /y
+              reg save HKLM\SYSTEM "C:\EmptyPE\Windows\System32\Config\SYSTEM" /y
+              Copy-Item "C:\Users\Default\NTUSER.DAT" "C:\EmptyPE\Windows\System32\Config\DEFAULT" -Force
+              dism /Capture-Image /ImageFile:"C:\VirtualSource\sources\boot.wim" /CaptureDir:"C:\EmptyPE" /Name:"WinPE 26100 Base" /Compress:fast
+            }
             echo "PE_SOURCE=C:\VirtualSource\" >> $env:GITHUB_ENV
           }
 
@@ -51,11 +77,9 @@ jobs:
           $baseDir = "$env:TEMP\Baseline"
           New-Item -ItemType Directory -Force -Path "$baseDir\Mount", "$baseDir\Reg" | Out-Null
 
-          # 挂载原始 boot.wim 记录初始文件与注册表
           $wimPath = Join-Path $env:PE_SOURCE "sources\boot.wim"
           dism /Mount-Wim /WimFile:"$wimPath" /index:1 /MountDir:"$baseDir\Mount" /ReadOnly
 
-          # 记录原始文件哈希表
           $baseFiles = @{}
           Get-ChildItem "$baseDir\Mount" -Recurse -File -Force | ForEach-Object {
             $rel = $_.FullName.Substring("$baseDir\Mount".Length)
@@ -63,7 +87,6 @@ jobs:
           }
           $baseFiles | Export-Clixml "$baseDir\BaseFiles.xml"
 
-          # 导出原始注册表作为对比基线
           reg load HKLM\BASE_SOFT "$baseDir\Mount\Windows\System32\Config\SOFTWARE"
           reg load HKLM\BASE_USER "$baseDir\Mount\Windows\System32\Config\DEFAULT"
           reg export "HKLM\BASE_SOFT" "$baseDir\Reg\BASE_SOFT.reg" /y
@@ -78,30 +101,38 @@ jobs:
         run: |
           $projDir = "PhoenixPE\Projects\PhoenixPE"
           $projFile = "$projDir\script.project"
-          (Get-Content $projFile) -replace '^SourceDir=.*', "SourceDir=$($env:PE_SOURCE)" | Set-Content $projFile
+          if (Test-Path $projFile) {
+            (Get-Content $projFile) -replace '^SourceDir=.*', "SourceDir=$($env:PE_SOURCE)" | Set-Content $projFile
+          }
 
-          Get-ChildItem -Path "$projDir\Apps" -Filter "*.script" -Recurse | ForEach-Object {
+          # 取消所有第三方 Apps
+          Get-ChildItem -Path "$projDir\Apps" -Filter "*.script" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
             (Get-Content $_.FullName) -replace '^Selected=True', 'Selected=False' | Set-Content $_.FullName
           }
-          Get-ChildItem -Path "$projDir\Shell" -Filter "*StartAllBack*.script" -Recurse | ForEach-Object {
+          # 取消 StartAllBack，保持纯净 Explorer 底座以便配合 LegacyDesk.dll
+          Get-ChildItem -Path "$projDir\Shell" -Filter "*StartAllBack*.script" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
             (Get-Content $_.FullName) -replace '^Selected=True', 'Selected=False' | Set-Content $_.FullName
           }
-          Get-ChildItem -Path "$projDir\Finalize" -Filter "*.script" -Recurse | ForEach-Object {
+          # 禁用 Finalize 最终打包，保留解压后的 Target 文件夹
+          Get-ChildItem -Path "$projDir\Finalize" -Filter "*.script" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
             (Get-Content $_.FullName) -replace '^Selected=True', 'Selected=False' | Set-Content $_.FullName
           }
 
           cd PhoenixPE
           .\Binary\PEBakery.exe /build /project="Projects\PhoenixPE\script.project" /silent
 
-      - name: 6. 执行全量对比：提取增删改文件、生成差异报告与增量 .reg
+      - name: 6. 执行流式全量对比：提取增删改文件、生成差异报告与增量 .reg
         shell: pwsh
         run: |
           $baseDir   = "$env:TEMP\Baseline"
           $targetDir = "PhoenixPE\Workbench\PhoenixPE\Target"
-          $outPkg    = "$env:TEMP\PhoenixPE_26100_Delta_Package"
+          if (-not (Test-Path $targetDir)) {
+            throw "未找到 PhoenixPE 构建输出目录: $targetDir"
+          }
+
+          $outPkg        = "$env:TEMP\PhoenixPE_26100_Delta_Package"
           $deltaFilesDir = "$outPkg\Added_And_Modified_Files"
           $deltaRegDir   = "$outPkg\Registry_Changes"
-
           New-Item -ItemType Directory -Force -Path $deltaFilesDir, $deltaRegDir | Out-Null
 
           # --- A. 文件增删改对比 ---
@@ -112,7 +143,6 @@ jobs:
 
           Get-ChildItem "$targetDir" -Recurse -File -Force | ForEach-Object {
             $rel = $_.FullName.Substring($targetDir.Length)
-            # 跳过注册表配置单元二进制本体（将在注册表报告中单独精确解析）
             if ($rel -match '\\Windows\\System32\\Config\\(SOFTWARE|DEFAULT|SYSTEM|SAM|SECURITY)(\.LOG.*)?$') { return }
 
             $hash = (Get-FileHash $_.FullName -Algorithm MD5).Hash
@@ -138,7 +168,7 @@ jobs:
           }
           $reportLines | Set-Content "$outPkg\File_Changes_Report.txt" -Encoding UTF8
 
-          # --- B. 注册表增删改对比 ---
+          # --- B. 高速流式注册表增删改对比 ---
           reg load HKLM\NEW_SOFT "$targetDir\Windows\System32\Config\SOFTWARE"
           reg load HKLM\NEW_USER "$targetDir\Windows\System32\Config\DEFAULT"
           reg export "HKLM\NEW_SOFT" "$baseDir\Reg\NEW_SOFT.reg" /y
@@ -146,25 +176,44 @@ jobs:
           reg unload HKLM\NEW_SOFT
           reg unload HKLM\NEW_USER
 
-          function Parse-RegFile($path, $rootReplace) {
-            $data = @{}
+          function Parse-RegStream($path, $oldPrefix, $newPrefix) {
+            $data = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.Dictionary[string, string]]]::new([System.StringComparer]::OrdinalIgnoreCase)
             $curKey = ""
-            $lines = Get-Content $path -Encoding Unicode
-            $buf = ""
-            foreach ($line in $lines) {
-              if ($line -match '\\$') {
-                $buf += $line.Substring(0, $line.Length - 1)
+            $reader = [System.IO.StreamReader]::new($path, [System.Text.Encoding]::Unicode)
+            $sb = [System.Text.StringBuilder]::new()
+            while (($line = $reader.ReadLine()) -ne $null) {
+              if ($line.EndsWith("\")) {
+                [void]$sb.Append($line.Substring(0, $line.Length - 1))
                 continue
               }
-              $fullLine = $buf + $line
-              $buf = ""
-              if ($fullLine -match '^\[(.+)\]$') {
-                $curKey = $matches[1] -replace [regex]::Escape($rootReplace.Old), $rootReplace.New
-                if (-not $data.ContainsKey($curKey)) { $data[$curKey] = @{} }
-              } elseif ($curKey -ne "" -and $fullLine -match '^(@|".+?")=(.+)$') {
-                $data[$curKey][$matches[1]] = $matches[2]
+              if ($sb.Length -gt 0) {
+                [void]$sb.Append($line)
+                $fullLine = $sb.ToString()
+                $sb.Clear() | Out-Null
+              } else {
+                $fullLine = $line
+              }
+
+              if ($fullLine.StartsWith("[") -and $fullLine.EndsWith("]")) {
+                $rawKey = $fullLine.Substring(1, $fullLine.Length - 2)
+                if ($rawKey.StartsWith($oldPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                  $curKey = $newPrefix + $rawKey.Substring($oldPrefix.Length)
+                } else {
+                  $curKey = $rawKey
+                }
+                if (-not $data.ContainsKey($curKey)) {
+                  $data[$curKey] = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                }
+              } elseif ($curKey -ne "" -and ($fullLine.StartsWith("@=") -or $fullLine.StartsWith('"'))) {
+                $eqIdx = $fullLine.IndexOf('=')
+                if ($eqIdx -gt 0) {
+                  $vName = $fullLine.Substring(0, $eqIdx)
+                  $vData = $fullLine.Substring($eqIdx + 1)
+                  $data[$curKey][$vName] = $vData
+                }
               }
             }
+            $reader.Close()
             return $data
           }
 
@@ -173,54 +222,50 @@ jobs:
           $deltaRegLines.Add("Windows Registry Editor Version 5.00`r`n")
 
           $pairs = @(
-            @{ Base="$baseDir\Reg\BASE_SOFT.reg"; New="$baseDir\Reg\NEW_SOFT.reg"; Old="HKEY_LOCAL_MACHINE\BASE_SOFT"; NewRoot="HKEY_LOCAL_MACHINE\SOFTWARE" },
-            @{ Base="$baseDir\Reg\BASE_USER.reg"; New="$baseDir\Reg\NEW_USER.reg"; Old="HKEY_LOCAL_MACHINE\BASE_USER"; NewRoot="HKEY_CURRENT_USER" }
+            @{ Base="$baseDir\Reg\BASE_SOFT.reg"; New="$baseDir\Reg\NEW_SOFT.reg"; BaseOld="HKEY_LOCAL_MACHINE\BASE_SOFT"; NewOld="HKEY_LOCAL_MACHINE\NEW_SOFT"; TargetRoot="HKEY_LOCAL_MACHINE\SOFTWARE" },
+            @{ Base="$baseDir\Reg\BASE_USER.reg"; New="$baseDir\Reg\NEW_USER.reg"; BaseOld="HKEY_LOCAL_MACHINE\BASE_USER"; NewOld="HKEY_LOCAL_MACHINE\NEW_USER"; TargetRoot="HKEY_CURRENT_USER" }
           )
 
           foreach ($p in $pairs) {
-            $bMap = Parse-RegFile $p.Base @{ Old=$p.Old; New=$p.NewRoot }
-            $nMap = Parse-RegFile $p.New  @{ Old=($p.Old -replace 'BASE_','NEW_'); New=$p.NewRoot }
+            $bMap = Parse-RegStream $p.Base $p.BaseOld $p.TargetRoot
+            $nMap = Parse-RegStream $p.New  $p.NewOld  $p.TargetRoot
 
-            # 检查新增和修改的键/值
             foreach ($k in ($nMap.Keys | Sort-Object)) {
               if (-not $bMap.ContainsKey($k)) {
                 $regDiffReport.Add("[REG ADDED KEY]   $k")
                 $deltaRegLines.Add("[$k]")
-                foreach ($v in $nMap[$k].Keys) {
-                  $val = $nMap[$k][$v]
-                  $regDiffReport.Add("    + $v = $val")
-                  $deltaRegLines.Add("$v=$val")
+                foreach ($kv in $nMap[$k].GetEnumerator()) {
+                  $regDiffReport.Add("    + $($kv.Key) = $($kv.Value)")
+                  $deltaRegLines.Add("$($kv.Key)=$($kv.Value)")
                 }
                 $deltaRegLines.Add("")
               } else {
                 $keyHeaderWritten = $false
-                foreach ($v in $nMap[$k].Keys) {
-                  $nVal = $nMap[$k][$v]
-                  if (-not $bMap[$k].ContainsKey($v)) {
-                    $regDiffReport.Add("[REG ADDED VAL]   $k -> $v = $nVal")
+                foreach ($kv in $nMap[$k].GetEnumerator()) {
+                  if (-not $bMap[$k].ContainsKey($kv.Key)) {
+                    $regDiffReport.Add("[REG ADDED VAL]   $k -> $($kv.Key) = $($kv.Value)")
                     if (-not $keyHeaderWritten) { $deltaRegLines.Add("[$k]"); $keyHeaderWritten = $true }
-                    $deltaRegLines.Add("$v=$nVal")
-                  } elseif ($bMap[$k][$v] -ne $nVal) {
-                    $oVal = $bMap[$k][$v]
-                    $regDiffReport.Add("[REG MODIFIED]    $k -> $v")
+                    $deltaRegLines.Add("$($kv.Key)=$($kv.Value)")
+                  } elseif ($bMap[$k][$kv.Key] -ne $kv.Value) {
+                    $oVal = $bMap[$k][$kv.Key]
+                    $regDiffReport.Add("[REG MODIFIED]    $k -> $($kv.Key)")
                     $regDiffReport.Add("    - 旧值: $oVal")
-                    $regDiffReport.Add("    + 新值: $nVal")
+                    $regDiffReport.Add("    + 新值: $($kv.Value)")
                     if (-not $keyHeaderWritten) { $deltaRegLines.Add("[$k]"); $keyHeaderWritten = $true }
-                    $deltaRegLines.Add("$v=$nVal")
+                    $deltaRegLines.Add("$($kv.Key)=$($kv.Value)")
                   }
                 }
-                foreach ($v in $bMap[$k].Keys) {
-                  if (-not $nMap[$k].ContainsKey($v)) {
-                    $regDiffReport.Add("[REG DELETED VAL] $k -> $v")
+                foreach ($kv in $bMap[$k].GetEnumerator()) {
+                  if (-not $nMap[$k].ContainsKey($kv.Key)) {
+                    $regDiffReport.Add("[REG DELETED VAL] $k -> $($kv.Key)")
                     if (-not $keyHeaderWritten) { $deltaRegLines.Add("[$k]"); $keyHeaderWritten = $true }
-                    $deltaRegLines.Add("$v=-")
+                    $deltaRegLines.Add("$($kv.Key)=-")
                   }
                 }
                 if ($keyHeaderWritten) { $deltaRegLines.Add("") }
               }
             }
 
-            # 检查被删除的整个键
             foreach ($k in ($bMap.Keys | Sort-Object)) {
               if (-not $nMap.ContainsKey($k)) {
                 $regDiffReport.Add("[REG DELETED KEY] $k")
