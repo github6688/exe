@@ -178,7 +178,7 @@ jobs:
 
           dism /Unmount-Wim /MountDir:"$baseDir\Mount" /Discard
 
-      - name: 5. 运行原版 PEBakery.exe 自动执行 PhoenixPE 提取 (零硬编码)
+      - name: 5. 运行原版 PEBakery.exe 自动提取原生桌面与任务栏
         shell: pwsh
         run: |
           $rootDir  = (Resolve-Path "PhoenixPE").Path
@@ -190,23 +190,18 @@ jobs:
           $content = $content -replace '^SourceDir=.*', "SourceDir=$($env:PE_SOURCE)"
           Set-Content $projFile -Value $content
 
-          # 2. 取消第三方 Apps 与 Finalize 打包（保留 Target 解压目录供第 6 步对比）
+          # 2. 仅取消第三方软件 (Apps) 与最终打包 (Finalize)，完整保留 PhoenixPE 原生 Shell 默认设置
           foreach ($dir in @("Apps", "Finalize")) {
             Get-ChildItem -Path "$projDir\$dir" -Filter "*.script" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
               (Get-Content $_.FullName) -replace '^Selected=True', 'Selected=False' | Set-Content $_.FullName
             }
           }
 
-          # 3. 禁用 StartAllBack（保留纯净 Explorer 底座以便配合你的 LegacyDesk.dll）
-          Get-ChildItem -Path "$projDir\Shell" -Filter "*StartAllBack*.script" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
-            (Get-Content $_.FullName) -replace '^Selected=True', 'Selected=False' | Set-Content $_.FullName
-          }
-
-          # 4. 安装 .NET 6.0 Desktop Runtime
+          # 3. 安装 .NET 6.0 Desktop Runtime
           choco install dotnet-6.0-desktopruntime -y --no-progress
           $env:DOTNET_ROLL_FORWARD = "Major"
 
-          # 5. 使用正确绝对路径调用原版 PEBakery.exe 执行全自动提取
+          # 4. 使用正确绝对路径调用原版 PEBakery.exe 执行全自动提取
           $peBakery = "$rootDir\Binary\PEBakery.exe"
           Write-Host "Executing native PEBakery build on: $projFile"
           $proc = Start-Process -FilePath $peBakery -ArgumentList "/build /project=`"$projFile`" /close" -WorkingDirectory $rootDir -PassThru
