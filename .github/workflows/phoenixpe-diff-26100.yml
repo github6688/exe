@@ -45,9 +45,8 @@ jobs:
       - name: 2.5 Setup Windows ADK 10.1.26100.9457 Deployment Tools & WinPE
         shell: pwsh
         run: |
-          $adkDir    = "C:\ADK_26100_9457"
-          $layoutDir = "C:\ADK_Layout"
-          New-Item -ItemType Directory -Force -Path $adkDir, "$layoutDir\adk", "$layoutDir\winpe" | Out-Null
+          $tmpDir = "C:\ADK_Setup_Tmp"
+          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
 
           $proto = "https"
           $sub   = "go"
@@ -56,32 +55,31 @@ jobs:
           $url1  = "${proto}://${sub}.${dom}/${path}2289980"
           $url2  = "${proto}://${sub}.${dom}/${path}2289981"
 
-          curl.exe -L "$url1" -o "$adkDir\adksetup.exe"
-          curl.exe -L "$url2" -o "$adkDir\adkwinpesetup.exe"
+          curl.exe -L "$url1" -o "$tmpDir\adksetup.exe"
+          curl.exe -L "$url2" -o "$tmpDir\adkwinpesetup.exe"
 
-          # 1. 使用 /layout 离线下载 10.1.26100.9457 精确版本的 MSI 安装包
-          Write-Host "Downloading ADK 10.1.26100.9457 Deployment Tools layout..."
-          Start-Process -FilePath "$adkDir\adksetup.exe" -ArgumentList "/quiet /layout `"$layoutDir\adk`" /features OptionId.DeploymentTools" -Wait
+          # 原地静默安装/更新默认 Kits 目录下的 10.1.26100.9457 部署工具与 WinPE 组件（不传 /installpath 以避免 Modify 模式 0x3e9 冲突）
+          Write-Host "Installing/Updating ADK 10.1.26100.9457 Deployment Tools..."
+          $p1 = Start-Process -FilePath "$tmpDir\adksetup.exe" -ArgumentList "/quiet /ceip off /norestart /log `"$tmpDir\adk.log`" /features OptionId.DeploymentTools" -Wait -PassThru
+          Write-Host "adksetup exit code: $($p1.ExitCode)"
 
-          Write-Host "Downloading ADK 10.1.26100.9457 WinPE Add-on layout..."
-          Start-Process -FilePath "$adkDir\adkwinpesetup.exe" -ArgumentList "/quiet /layout `"$layoutDir\winpe`" /features OptionId.WindowsPreinstallationEnvironment" -Wait
+          Write-Host "Installing/Updating ADK 10.1.26100.9457 WinPE Add-on..."
+          $p2 = Start-Process -FilePath "$tmpDir\adkwinpesetup.exe" -ArgumentList "/quiet /ceip off /norestart /log `"$tmpDir\winpe.log`" /features OptionId.WindowsPreinstallationEnvironment" -Wait -PassThru
+          Write-Host "adkwinpesetup exit code: $($p2.ExitCode)"
 
-          # 2. 直接用 msiexec 安装所有下载到的 10.1.26100.9457 MSI 包到指定目录 (绕开 Bundle 状态冲突)
-          $msis = Get-ChildItem -Path $layoutDir -Filter "*.msi" -Recurse
-          if ($msis.Count -eq 0) {
-            throw "未下载到任何 10.1.26100.9457 MSI 安装包"
+          $kitRoot  = "C:\Program Files (x86)\Windows Kits\10\Assessment and Deployment Kit"
+          $dismPath = "$kitRoot\Deployment Tools\amd64\DISM"
+          $oscPath  = "$kitRoot\Deployment Tools\amd64\Oscdimg"
+          $winpeWim = "$kitRoot\Windows Preinstallation Environment\amd64\en-us\winpe.wim"
+
+          if (-not (Test-Path "$dismPath\dism.exe")) {
+            if (Test-Path "$tmpDir\adk.log") { Get-Content "$tmpDir\adk.log" -Tail 30 }
+            throw "ADK Deployment Tools 10.1.26100.9457 安装失败"
           }
-          foreach ($msi in $msis) {
-            Write-Host "Installing MSI: $($msi.Name)..."
-            Start-Process -FilePath "msiexec.exe" -ArgumentList "/i `"$($msi.FullName)`" /qn /norestart KITSROOT=`"$adkDir\Assessment and Deployment Kit\`" SKIP_EULA=1" -Wait
+          if (-not (Test-Path $winpeWim)) {
+            if (Test-Path "$tmpDir\winpe.log") { Get-Content "$tmpDir\winpe.log" -Tail 30 }
+            throw "ADK winpe.wim 10.1.26100.9457 未找到"
           }
-
-          $dismPath = "$adkDir\Assessment and Deployment Kit\Deployment Tools\amd64\DISM"
-          $oscPath  = "$adkDir\Assessment and Deployment Kit\Deployment Tools\amd64\Oscdimg"
-          $winpeWim = "$adkDir\Assessment and Deployment Kit\Windows Preinstallation Environment\amd64\en-us\winpe.wim"
-
-          if (-not (Test-Path "$dismPath\dism.exe")) { throw "ADK Deployment Tools 10.1.26100.9457 安装失败" }
-          if (-not (Test-Path $winpeWim)) { throw "ADK winpe.wim 10.1.26100.9457 未找到" }
 
           echo "$dismPath" >> $env:GITHUB_PATH
           echo "$oscPath" >> $env:GITHUB_PATH
