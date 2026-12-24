@@ -121,21 +121,27 @@ jobs:
               "\Windows\Microsoft.NET\*",
               "\Windows\Logs\*",
               "\Windows\Temp\*",
-              "\Windows\servicing\*",
-              "\Windows\System32\config\*",
-              "\Windows\System32\winevt\Logs\*",
-              "\Windows\System32\LogFiles\*"
+              "\Windows\servicing\*"
             ) | Set-Content "C:\wimscript.ini" -Encoding ASCII
 
             New-Item -ItemType Directory -Force -Path "C:\VirtualSource\sources" | Out-Null
 
-            # 启用 VSS 服务并加上 /Snapshot 参数，彻底绕过正在运行系统的文件占用锁
+            # 通过 Windows 原生 VSS 创建只读卷影副本并挂载为虚拟盘符 S:\，彻底避免 Error: 32 文件占用锁
             Start-Service -Name VSS -ErrorAction SilentlyContinue
-            dism /Capture-Image /ImageFile:"C:\VirtualSource\sources\install.wim" /CaptureDir:C:\ /Name:"Windows 26100" /ConfigFile:"C:\wimscript.ini" /Compress:none /Snapshot
+            $vss = (Get-WmiObject -List Win32_ShadowCopy).Create("C:\", "ClientAccessible")
+            $shadow = Get-WmiObject Win32_ShadowCopy | Where-Object { $_.ID -eq $vss.ShadowID }
+            $shadowPath = $shadow.DeviceObject + "\"
+            cmd /c "mklink /d C:\ShadowC `"$shadowPath`""
+
+            dism /Capture-Image /ImageFile:"C:\VirtualSource\sources\install.wim" /CaptureDir:"C:\ShadowC" /Name:"Windows 26100" /ConfigFile:"C:\wimscript.ini" /Compress:none
             if ($LASTEXITCODE -ne 0) {
               Get-Content "C:\Windows\Logs\DISM\dism.log" -Tail 20
               throw "DISM Capture failed with exit code $LASTEXITCODE"
             }
+
+            # 清理卷影副本链接
+            cmd /c "rmdir C:\ShadowC"
+            $shadow.Delete()
 
             # 直接复制官方 10.1.26100.9457 原生 winpe.wim 作为干净基准 boot.wim
             Copy-Item "$env:ADK_WINPE_WIM" "C:\VirtualSource\sources\boot.wim" -Force
