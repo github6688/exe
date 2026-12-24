@@ -222,18 +222,21 @@ jobs:
           choco install dotnet-6.0-desktopruntime -y --no-progress
           $env:DOTNET_ROLL_FORWARD = "Major"
 
-          # 使用 Start-Process -Wait 同步等待无头构建完成
-          $launcher  = "$rootDir\Binary\PEBakeryLauncher.exe"
-          $peBakery  = "$rootDir\Binary\PEBakery.exe"
-          $targetExe = if (Test-Path $launcher) { $launcher } else { $peBakery }
+          # 直接调用 PEBakery.exe（不走 PEBakeryLauncher.exe 防止层级错位弹窗挂起）
+          $peBakery = "$rootDir\Binary\PEBakery.exe"
+          Write-Host "Starting build with: $peBakery"
 
-          Write-Host "Starting build with: $targetExe"
-          Start-Process -FilePath $targetExe -ArgumentList "/build /project=`"PhoenixPE`" /baseDir=`"$rootDir`" /close" -WorkingDirectory $rootDir -Wait
+          $proc = Start-Process -FilePath $peBakery -ArgumentList "/build /project=`"PhoenixPE`" /baseDir=`"$rootDir`" /close" -WorkingDirectory $rootDir -PassThru
+          # 最多等待 10 分钟（600秒），防止无头模式下弹窗导致无限期挂起
+          if (-not $proc.WaitForExit(600000)) {
+            Write-Host "[警告] PEBakery 运行超时，正在强制结束并读取日志..."
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+          }
 
-          # 检查输出目录并打印 Workbench 与 Logs 实际目录结构
+          # 打印 Workbench 输出目录与构建日志以便核对
           Write-Host "Listing Workbench contents:"
           Get-ChildItem "$rootDir\Workbench" -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object FullName
-          Get-ChildItem "$rootDir\Logs" -ErrorAction SilentlyContinue | Select-Object FullName
+          Get-ChildItem "$rootDir\Logs" -Recurse -ErrorAction SilentlyContinue | Select-Object FullName
 
       - name: 6. 执行全量对比：提取增删改替换文件、三大注册表差异报告与增量 .reg
         shell: pwsh
