@@ -102,8 +102,7 @@ jobs:
               "\pagefile.sys",
               "\hiberfil.sys",
               "\swapfile.sys",
-              "\DumpStack.log",
-              "\DumpStack.log.tmp",
+              "\DumpStack.log*",
               "\$Recycle.Bin",
               "\$WinREAgent",
               "\Config.Msi",
@@ -129,7 +128,14 @@ jobs:
             ) | Set-Content "C:\wimscript.ini" -Encoding ASCII
 
             New-Item -ItemType Directory -Force -Path "C:\VirtualSource\sources" | Out-Null
-            dism /Capture-Image /ImageFile:"C:\VirtualSource\sources\install.wim" /CaptureDir:C:\ /Name:"Windows 26100" /ConfigFile:"C:\wimscript.ini" /Compress:none
+
+            # 启用 VSS 服务并加上 /Snapshot 参数，彻底绕过正在运行系统的文件占用锁
+            Start-Service -Name VSS -ErrorAction SilentlyContinue
+            dism /Capture-Image /ImageFile:"C:\VirtualSource\sources\install.wim" /CaptureDir:C:\ /Name:"Windows 26100" /ConfigFile:"C:\wimscript.ini" /Compress:none /Snapshot
+            if ($LASTEXITCODE -ne 0) {
+              Get-Content "C:\Windows\Logs\DISM\dism.log" -Tail 20
+              throw "DISM Capture failed with exit code $LASTEXITCODE"
+            }
 
             # 直接复制官方 10.1.26100.9457 原生 winpe.wim 作为干净基准 boot.wim
             Copy-Item "$env:ADK_WINPE_WIM" "C:\VirtualSource\sources\boot.wim" -Force
