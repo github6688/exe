@@ -190,7 +190,7 @@ jobs:
           $content = $content -replace '^SourceDir=.*', "SourceDir=$($env:PE_SOURCE)"
           Set-Content $projFile -Value $content
 
-          # 2. 预生成 PEBakery.ini 跳过首次启动向导
+          # 2. 预生成 PEBakery.ini 配置源目录
           @(
             "[General]",
             "EngineVersion=1.0.0",
@@ -209,33 +209,18 @@ jobs:
             }
           }
 
-          # 4. 安装 .NET 6.0 Desktop Runtime
+          # 4. 安装 .NET 6.0 Desktop Runtime (匹配 PEBakery Official Release 要求)
           choco install dotnet-6.0-desktopruntime -y --no-progress
-          $env:DOTNET_ROLL_FORWARD = "Major"
 
-          # 5. 通过 Windows 计划任务 (/IT 交互式会话) 在 Session 1 桌面中运行原版 PEBakery.exe，解决 Session 0 WPF 死锁
+          # 5. 使用 PEBakery 官方手册规定的双短横线参数 (--baseDir / --build / --project / --close)
           $peBakery = "$rootDir\Binary\PEBakery.exe"
-          $runBat   = "$rootDir\run_pebakery.bat"
-          @(
-            "@echo off",
-            "cd /d `"$rootDir`"",
-            "`"$peBakery`" /build /project=`"PhoenixPE`" /baseDir=`"$rootDir`" /close"
-          ) | Set-Content $runBat -Encoding ASCII
+          Write-Host "Running PEBakery CLI with --baseDir `"$rootDir`" --build --project `"PhoenixPE`" --close"
+          $proc = Start-Process -FilePath $peBakery -ArgumentList "--baseDir `"$rootDir`" --build --project `"PhoenixPE`" --close" -WorkingDirectory $rootDir -PassThru
 
-          schtasks /Create /TN "RunPEBakery" /TR "`"$runBat`"" /SC ONCE /ST 23:59 /RU "runneradmin" /IT /F
-          schtasks /Run /TN "RunPEBakery"
-
-          # 等待 PEBakery.exe 进程启动并运行完成 (最多等待 6 分钟)
-          Start-Sleep -Seconds 5
-          $sw = [System.Diagnostics.Stopwatch]::StartNew()
-          while ((Get-Process -Name "PEBakery" -ErrorAction SilentlyContinue) -and ($sw.Elapsed.TotalSeconds -lt 360)) {
-            Start-Sleep -Seconds 5
-          }
-          if (Get-Process -Name "PEBakery" -ErrorAction SilentlyContinue) {
+          if (-not $proc.WaitForExit(360000)) {
             Write-Host "[警告] PEBakery 运行超时，正在结束进程..."
-            Stop-Process -Name "PEBakery" -Force -ErrorAction SilentlyContinue
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
           }
-          schtasks /Delete /TN "RunPEBakery" /F | Out-Null
 
           # 打印构建日志内容与 Workbench 目录
           Get-ChildItem "$rootDir\Logs" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
