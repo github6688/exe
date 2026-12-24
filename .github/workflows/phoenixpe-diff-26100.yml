@@ -1,0 +1,240 @@
+name: PhoenixPE 26100 Delta Diff (Files & Registry)
+
+on:
+  workflow_dispatch:
+    inputs:
+      win_iso_url:
+        description: '可选：26100 原版 Windows 11/Server 2025 ISO 直链（留空则自动用云端 26100 生成源）'
+        required: false
+        default: ''
+        type: string
+
+jobs:
+  extract-diff:
+    runs-on: windows-2025 # 固定使用 Build 26100 环境
+
+    steps:
+      - name: 1. 拉取 PhoenixPE 官方源码与 PEBakery 引擎
+        uses: actions/checkout@v4
+        with:
+          repository: PhoenixPE/PhoenixPE
+          path: PhoenixPE
+
+      - name: 2. 部署 PEBakery 引擎
+        shell: pwsh
+        run: |
+          $release = Invoke-RestMethod -Uri "https://github.com"
+          $asset = $release.assets | Where-Object { $_.name -like "*x64*.zip" -or $_.name -like "*.7z" } | Select-Object -First 1
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "pebakery.archive"
+          7z x pebakery.archive -o"PhoenixPE\Binary" -y
+
+      - name: 3. 准备 26100 源镜像与干净基准 boot.wim
+        shell: pwsh
+        run: |
+          if ("${{ inputs.win_iso_url }}" -ne "") {
+            curl.exe -L "${{ inputs.win_iso_url }}" -o "C:\Win26100.iso"
+            $mount = Mount-DiskImage -ImagePath "C:\Win26100.iso" -PassThru
+            $srcDrive = ($mount | Get-Volume).DriveLetter + ":\"
+            echo "PE_SOURCE=$srcDrive" >> $env:GITHUB_ENV
+          } else {
+            Install-Language -Language zh-CN -ExcludeFeatures
+            New-Item -ItemType Directory -Force -Path "C:\VirtualSource\sources" | Out-Null
+            dism /Capture-Image /ImageFile:"C:\VirtualSource\sources\install.wim" /CaptureDir:C:\Windows /Name:"Windows 26100" /Compress:fast
+            $winre = Get-ChildItem -Path C:\ -Filter "winre.wim" -Recurse -Force -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($winre) { Copy-Item $winre.FullName "C:\VirtualSource\sources\boot.wim" -Force }
+            echo "PE_SOURCE=C:\VirtualSource\" >> $env:GITHUB_ENV
+          }
+
+      - name: 4. 录制原始干净 WinPE 基线快照 (文件列表与原始注册表)
+        shell: pwsh
+        run: |
+          $baseDir = "$env:TEMP\Baseline"
+          New-Item -ItemType Directory -Force -Path "$baseDir\Mount", "$baseDir\Reg" | Out-Null
+
+          # 挂载原始 boot.wim 记录初始文件与注册表
+          $wimPath = Join-Path $env:PE_SOURCE "sources\boot.wim"
+          dism /Mount-Wim /WimFile:"$wimPath" /index:1 /MountDir:"$baseDir\Mount" /ReadOnly
+
+          # 记录原始文件哈希表
+          $baseFiles = @{}
+          Get-ChildItem "$baseDir\Mount" -Recurse -File -Force | ForEach-Object {
+            $rel = $_.FullName.Substring("$baseDir\Mount".Length)
+            $baseFiles[$rel] = (Get-FileHash $_.FullName -Algorithm MD5).Hash
+          }
+          $baseFiles | Export-Clixml "$baseDir\BaseFiles.xml"
+
+          # 导出原始注册表作为对比基线
+          reg load HKLM\BASE_SOFT "$baseDir\Mount\Windows\System32\Config\SOFTWARE"
+          reg load HKLM\BASE_USER "$baseDir\Mount\Windows\System32\Config\DEFAULT"
+          reg export "HKLM\BASE_SOFT" "$baseDir\Reg\BASE_SOFT.reg" /y
+          reg export "HKLM\BASE_USER" "$baseDir\Reg\BASE_USER.reg" /y
+          reg unload HKLM\BASE_SOFT
+          reg unload HKLM\BASE_USER
+
+          dism /Unmount-Wim /MountDir:"$baseDir\Mount" /Discard
+
+      - name: 5. 运行 PhoenixPE 仅提取桌面与任务栏组件 (禁用 Apps/SAB/Finalize)
+        shell: pwsh
+        run: |
+          $projDir = "PhoenixPE\Projects\PhoenixPE"
+          $projFile = "$projDir\script.project"
+          (Get-Content $projFile) -replace '^SourceDir=.*', "SourceDir=$($env:PE_SOURCE)" | Set-Content $projFile
+
+          Get-ChildItem -Path "$projDir\Apps" -Filter "*.script" -Recurse | ForEach-Object {
+            (Get-Content $_.FullName) -replace '^Selected=True', 'Selected=False' | Set-Content $_.FullName
+          }
+          Get-ChildItem -Path "$projDir\Shell" -Filter "*StartAllBack*.script" -Recurse | ForEach-Object {
+            (Get-Content $_.FullName) -replace '^Selected=True', 'Selected=False' | Set-Content $_.FullName
+          }
+          Get-ChildItem -Path "$projDir\Finalize" -Filter "*.script" -Recurse | ForEach-Object {
+            (Get-Content $_.FullName) -replace '^Selected=True', 'Selected=False' | Set-Content $_.FullName
+          }
+
+          cd PhoenixPE
+          .\Binary\PEBakery.exe /build /project="Projects\PhoenixPE\script.project" /silent
+
+      - name: 6. 执行全量对比：提取增删改文件、生成差异报告与增量 .reg
+        shell: pwsh
+        run: |
+          $baseDir   = "$env:TEMP\Baseline"
+          $targetDir = "PhoenixPE\Workbench\PhoenixPE\Target"
+          $outPkg    = "$env:TEMP\PhoenixPE_26100_Delta_Package"
+          $deltaFilesDir = "$outPkg\Added_And_Modified_Files"
+          $deltaRegDir   = "$outPkg\Registry_Changes"
+
+          New-Item -ItemType Directory -Force -Path $deltaFilesDir, $deltaRegDir | Out-Null
+
+          # --- A. 文件增删改对比 ---
+          $baseFiles = Import-Clixml "$baseDir\BaseFiles.xml"
+          $currFiles = @{}
+          $reportLines = New-Object System.Collections.Generic.List[string]
+          $reportLines.Add("================ PhoenixPE 26100 文件变更报告 ================")
+
+          Get-ChildItem "$targetDir" -Recurse -File -Force | ForEach-Object {
+            $rel = $_.FullName.Substring($targetDir.Length)
+            # 跳过注册表配置单元二进制本体（将在注册表报告中单独精确解析）
+            if ($rel -match '\\Windows\\System32\\Config\\(SOFTWARE|DEFAULT|SYSTEM|SAM|SECURITY)(\.LOG.*)?$') { return }
+
+            $hash = (Get-FileHash $_.FullName -Algorithm MD5).Hash
+            $currFiles[$rel] = $hash
+
+            if (-not $baseFiles.ContainsKey($rel)) {
+              $reportLines.Add("[ADDED]    $rel")
+              $dest = Join-Path $deltaFilesDir $rel
+              New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
+              Copy-Item $_.FullName $dest -Force
+            } elseif ($baseFiles[$rel] -ne $hash) {
+              $reportLines.Add("[MODIFIED] $rel")
+              $dest = Join-Path $deltaFilesDir $rel
+              New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
+              Copy-Item $_.FullName $dest -Force
+            }
+          }
+
+          foreach ($rel in $baseFiles.Keys) {
+            if (-not $currFiles.ContainsKey($rel)) {
+              $reportLines.Add("[DELETED]  $rel")
+            }
+          }
+          $reportLines | Set-Content "$outPkg\File_Changes_Report.txt" -Encoding UTF8
+
+          # --- B. 注册表增删改对比 ---
+          reg load HKLM\NEW_SOFT "$targetDir\Windows\System32\Config\SOFTWARE"
+          reg load HKLM\NEW_USER "$targetDir\Windows\System32\Config\DEFAULT"
+          reg export "HKLM\NEW_SOFT" "$baseDir\Reg\NEW_SOFT.reg" /y
+          reg export "HKLM\NEW_USER" "$baseDir\Reg\NEW_USER.reg" /y
+          reg unload HKLM\NEW_SOFT
+          reg unload HKLM\NEW_USER
+
+          function Parse-RegFile($path, $rootReplace) {
+            $data = @{}
+            $curKey = ""
+            $lines = Get-Content $path -Encoding Unicode
+            $buf = ""
+            foreach ($line in $lines) {
+              if ($line -match '\\$') {
+                $buf += $line.Substring(0, $line.Length - 1)
+                continue
+              }
+              $fullLine = $buf + $line
+              $buf = ""
+              if ($fullLine -match '^\[(.+)\]$') {
+                $curKey = $matches[1] -replace [regex]::Escape($rootReplace.Old), $rootReplace.New
+                if (-not $data.ContainsKey($curKey)) { $data[$curKey] = @{} }
+              } elseif ($curKey -ne "" -and $fullLine -match '^(@|".+?")=(.+)$') {
+                $data[$curKey][$matches[1]] = $matches[2]
+              }
+            }
+            return $data
+          }
+
+          $regDiffReport = New-Object System.Collections.Generic.List[string]
+          $deltaRegLines = New-Object System.Collections.Generic.List[string]
+          $deltaRegLines.Add("Windows Registry Editor Version 5.00`r`n")
+
+          $pairs = @(
+            @{ Base="$baseDir\Reg\BASE_SOFT.reg"; New="$baseDir\Reg\NEW_SOFT.reg"; Old="HKEY_LOCAL_MACHINE\BASE_SOFT"; NewRoot="HKEY_LOCAL_MACHINE\SOFTWARE" },
+            @{ Base="$baseDir\Reg\BASE_USER.reg"; New="$baseDir\Reg\NEW_USER.reg"; Old="HKEY_LOCAL_MACHINE\BASE_USER"; NewRoot="HKEY_CURRENT_USER" }
+          )
+
+          foreach ($p in $pairs) {
+            $bMap = Parse-RegFile $p.Base @{ Old=$p.Old; New=$p.NewRoot }
+            $nMap = Parse-RegFile $p.New  @{ Old=($p.Old -replace 'BASE_','NEW_'); New=$p.NewRoot }
+
+            # 检查新增和修改的键/值
+            foreach ($k in ($nMap.Keys | Sort-Object)) {
+              if (-not $bMap.ContainsKey($k)) {
+                $regDiffReport.Add("[REG ADDED KEY]   $k")
+                $deltaRegLines.Add("[$k]")
+                foreach ($v in $nMap[$k].Keys) {
+                  $val = $nMap[$k][$v]
+                  $regDiffReport.Add("    + $v = $val")
+                  $deltaRegLines.Add("$v=$val")
+                }
+                $deltaRegLines.Add("")
+              } else {
+                $keyHeaderWritten = $false
+                foreach ($v in $nMap[$k].Keys) {
+                  $nVal = $nMap[$k][$v]
+                  if (-not $bMap[$k].ContainsKey($v)) {
+                    $regDiffReport.Add("[REG ADDED VAL]   $k -> $v = $nVal")
+                    if (-not $keyHeaderWritten) { $deltaRegLines.Add("[$k]"); $keyHeaderWritten = $true }
+                    $deltaRegLines.Add("$v=$nVal")
+                  } elseif ($bMap[$k][$v] -ne $nVal) {
+                    $oVal = $bMap[$k][$v]
+                    $regDiffReport.Add("[REG MODIFIED]    $k -> $v")
+                    $regDiffReport.Add("    - 旧值: $oVal")
+                    $regDiffReport.Add("    + 新值: $nVal")
+                    if (-not $keyHeaderWritten) { $deltaRegLines.Add("[$k]"); $keyHeaderWritten = $true }
+                    $deltaRegLines.Add("$v=$nVal")
+                  }
+                }
+                foreach ($v in $bMap[$k].Keys) {
+                  if (-not $nMap[$k].ContainsKey($v)) {
+                    $regDiffReport.Add("[REG DELETED VAL] $k -> $v")
+                    if (-not $keyHeaderWritten) { $deltaRegLines.Add("[$k]"); $keyHeaderWritten = $true }
+                    $deltaRegLines.Add("$v=-")
+                  }
+                }
+                if ($keyHeaderWritten) { $deltaRegLines.Add("") }
+              }
+            }
+
+            # 检查被删除的整个键
+            foreach ($k in ($bMap.Keys | Sort-Object)) {
+              if (-not $nMap.ContainsKey($k)) {
+                $regDiffReport.Add("[REG DELETED KEY] $k")
+                $deltaRegLines.Add("[-$k]`r`n")
+              }
+            }
+          }
+
+          $regDiffReport | Set-Content "$deltaRegDir\Registry_Diff_Report.txt" -Encoding UTF8
+          $deltaRegLines | Set-Content "$deltaRegDir\PhoenixPE_26100_Delta.reg" -Encoding Unicode
+
+      - name: 7. 打包下载增量文件与增删改详细报告
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhoenixPE-26100-Delta-Package
+          path: ${{ runner.temp }}\PhoenixPE_26100_Delta_Package\**\*
+          retention-days: 5
