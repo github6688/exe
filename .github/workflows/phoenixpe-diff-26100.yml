@@ -103,7 +103,7 @@ jobs:
             "        string srcDir  = args[1];",
             "        string projDir = Path.Combine(rootDir, `"Projects`", `"PhoenixPE`");",
             "        string targetDir = Path.Combine(rootDir, `"Workbench`", `"PhoenixPE`", `"Target`");",
-            "        string srcMount  = @"D:\PE_Work\SrcMount";",
+            "        string srcMount  = `"D:\\PE_Work\\SrcMount`";",
             "        Directory.CreateDirectory(targetDir);",
             "        Directory.CreateDirectory(srcMount);",
             "",
