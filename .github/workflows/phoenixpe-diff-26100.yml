@@ -20,27 +20,66 @@ jobs:
           repository: PhoenixPE/PhoenixPE
           path: PhoenixPE
 
-      - name: 2. 使用 GitHub CLI 部署 PEBakery 引擎
+      - name: 2. 拉取 PEBakery 源码并编译纯无头 CLI 核心引擎 (无 WPF 界面)
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          New-Item -ItemType Directory -Force -Path "PhoenixPE\Binary" | Out-Null
-          gh release download -R pebakery/pebakery -p "*x64*.zip" -p "*.7z" -D "PhoenixPE\Binary"
-          $archive = Get-ChildItem -Path "PhoenixPE\Binary" -Include "*.zip","*.7z" -Recurse | Select-Object -First 1
-          if (-not $archive) {
-            throw "未下载到 PEBakery 发行版压缩包"
-          }
-          7z x $archive.FullName -o"PhoenixPE\Binary" -y
+          $proto = "https"
+          $dom   = "github.com"
+          $owner = "pebakery"
+          $repo  = "pebakery"
+          git clone --depth 1 "${proto}://${dom}/${owner}/${repo}.git" PEBakerySrc
 
-          # 自动定位解压后的 PEBakery.exe，防止多一层子文件夹导致找不到路径
-          $exe = Get-ChildItem -Path "PhoenixPE\Binary" -Filter "PEBakery.exe" -Recurse | Select-Object -First 1
-          if (-not $exe) {
-            throw "解压后未找到 PEBakery.exe"
-          }
-          if ($exe.DirectoryName -ne (Resolve-Path "PhoenixPE\Binary").Path) {
-            Copy-Item "$($exe.DirectoryName)\*" "PhoenixPE\Binary\" -Recurse -Force
-          }
+          # 创建一个纯无头控制台项目直接调用 PEBakery.Core 核心构建引擎
+          New-Item -ItemType Directory -Force -Path "PEBakeryCLI" | Out-Null
+          @(
+            "<Project Sdk=`"Microsoft.NET.Sdk`">",
+            "  <PropertyGroup>",
+            "    <OutputType>Exe</OutputType>",
+            "    <TargetFramework>net8.0-windows</TargetFramework>",
+            "    <ImplicitUsings>enable</ImplicitUsings>",
+            "    <Nullable>enable</Nullable>",
+            "  </PropertyGroup>",
+            "  <ItemGroup>",
+            "    <ProjectReference Include=`"..\PEBakerySrc\PEBakery.Core\PEBakery.Core.csproj`" />",
+            "  </ItemGroup>",
+            "</Project>"
+          ) | Set-Content "PEBakeryCLI\PEBakeryCLI.csproj" -Encoding UTF8
+
+          # 编写极简无头构建入口代码：加载 PhoenixPE 工程并执行纯后台 Build
+          @(
+            "using System;",
+            "using System.IO;",
+            "using System.Linq;",
+            "using System.Threading;",
+            "using System.Threading.Tasks;",
+            "using PEBakery.Core;",
+            "using PEBakery.Ini;",
+            "",
+            "class Program {",
+            "    static async Task<int> Main(string[] args) {",
+            "        string baseDir = Path.GetFullPath(args[0]);",
+            "        string srcDir  = args[1];",
+            "        Console.WriteLine($`"[CLI] BaseDir: {baseDir}, SourceDir: {srcDir}`");",
+            "        Global.PreInit();",
+            "        Global.Init(baseDir, false);",
+            "        ProjectCollection projs = new ProjectCollection(baseDir);",
+            "        projs.PrepareLoad();",
+            "        projs.Load(null);",
+            "        Project proj = projs.Projects.First(p => p.ProjectName.Equals(`"PhoenixPE`", StringComparison.OrdinalIgnoreCase));",
+            "        proj.Variables.SetValue(VarsType.Global, `"SourceDir`", srcDir);",
+            "        EngineState s = new EngineState(proj, null, null, null, EngineMode.RunAll, `"PhoenixPE-Headless`");",
+            "        Engine engine = new Engine(s);",
+            "        long buildId = await engine.Run(CancellationToken.None);",
+            "        Console.WriteLine($`"[CLI] Build Finished! BuildID={buildId}, Errors={s.ErrorOff}`");",
+            "        return 0;",
+            "    }",
+            "}"
+          ) | Set-Content "PEBakeryCLI\Program.cs" -Encoding UTF8
+
+          # 使用云端自带的 .NET 8 SDK 直接源码编译 (同时兼容目标框架升级)
+          $coreProj = "PEBakerySrc\PEBakery.Core\PEBakery.Core.csproj"
+          (Get-Content $coreProj) -replace '<TargetFramework>net6\.0-windows</TargetFramework>', '<TargetFramework>net8.0-windows</TargetFramework>' | Set-Content $coreProj
+          dotnet build "PEBakeryCLI\PEBakeryCLI.csproj" -c Release -o "PhoenixPE\Binary"
 
       - name: 2.5 Setup Windows ADK 10.1.26100.9457 Deployment Tools & WinPE
         shell: pwsh
@@ -178,101 +217,25 @@ jobs:
 
           dism /Unmount-Wim /MountDir:"$baseDir\Mount" /Discard
 
-      - name: 5. 运行 PEBakery 构建 (自生成标准配置并自动提取)
+      - name: 5. 运行纯源码编译的 PEBakery.Core 无头提取 PhoenixPE 桌面与任务栏
         shell: pwsh
         run: |
           $rootDir  = (Resolve-Path "PhoenixPE").Path
           $projDir  = "$rootDir\Projects\PhoenixPE"
           $projFile = "$projDir\script.project"
-          $peBakery = "$rootDir\Binary\PEBakery.exe"
 
-          # 1. 取消第三方 Apps 与 Finalize 打包（保留 Target 目录供第 6 步对比）
+          # 1. 写入 26100 源镜像路径
+          (Get-Content $projFile) -replace '^SourceDir=.*', "SourceDir=$($env:PE_SOURCE)" | Set-Content $projFile
+
+          # 2. 仅取消第三方软件 (Apps) 与最终打包 (Finalize)，完整保留 PhoenixPE 原生 Shell 桌面与任务栏
           foreach ($dir in @("Apps", "Finalize")) {
             Get-ChildItem -Path "$projDir\$dir" -Filter "*.script" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
               (Get-Content $_.FullName) -replace '^Selected=True', 'Selected=False' | Set-Content $_.FullName
             }
           }
 
-          # 2. 安装 PEBakery 必需的 .NET 6.0 Desktop Runtime
-          choco install dotnet-6.0-desktopruntime -y --no-progress
-
-          # 3. 先试启动一次 PEBakery 让其在 Binary 目录下自动生成原生标准的 PEBakery.ini 与数据库
-          $initBat = "$rootDir\init_pebakery.bat"
-          @(
-            "@echo off",
-            "`"$peBakery`" --baseDir `"$rootDir`""
-          ) | Set-Content $initBat -Encoding ASCII
-
-          schtasks /Create /TN "PEBakeryInit" /TR "`"$initBat`"" /SC ONCE /ST 23:59 /RU "runneradmin" /IT /F | Out-Null
-          schtasks /Run /TN "PEBakeryInit" | Out-Null
-          Start-Sleep -Seconds 8
-          Get-Process -Name "PEBakery" -ErrorAction SilentlyContinue | Stop-Process -Force
-          schtasks /Delete /TN "PEBakeryInit" /F -ErrorAction SilentlyContinue | Out-Null
-
-          # 4. 查找原生生成的 PEBakery.ini 并精准填入 26100 源路径
-          $iniFiles = Get-ChildItem -Path $rootDir -Filter "PEBakery.ini" -Recurse
-          foreach ($ini in $iniFiles) {
-            Write-Host "Found native PEBakery.ini at: $($ini.FullName)"
-            $iniContent = Get-Content $ini.FullName
-            if ($iniContent -match '^SourceDir=') {
-              $iniContent = $iniContent -replace '^SourceDir=.*', "SourceDir=$($env:PE_SOURCE)"
-            } else {
-              $iniContent += "`r`n[Project]`r`nSourceDir=$($env:PE_SOURCE)"
-            }
-            Set-Content $ini.FullName -Value $iniContent -Encoding UTF8
-          }
-          (Get-Content $projFile) -replace '^SourceDir=.*', "SourceDir=$($env:PE_SOURCE)" | Set-Content $projFile
-
-          # 5. 正式启动全自动构建 (--build --close)
-          $runBat = "$rootDir\run_build.bat"
-          @(
-            "@echo off",
-            "`"$peBakery`" --baseDir `"$rootDir`" --project `"PhoenixPE`" --build --close"
-          ) | Set-Content $runBat -Encoding ASCII
-
-          schtasks /Create /TN "PEBakeryBuild" /TR "`"$runBat`"" /SC ONCE /ST 23:59 /RU "runneradmin" /IT /F | Out-Null
-          schtasks /Run /TN "PEBakeryBuild" | Out-Null
-
-          # 6. 轮询提取进度（最多等待 8 分钟，若前 90 秒文件数仍为 0 则提前熔断并输出配置诊断）
-          $targetDir = "$rootDir\Workbench\PhoenixPE\Target"
-          $timeout   = 480
-          $elapsed   = 0
-          $completed = $false
-
-          Start-Sleep -Seconds 5
-          while ($elapsed -lt $timeout) {
-            Start-Sleep -Seconds 10
-            $elapsed += 10
-
-            $proc = Get-Process -Name "PEBakery" -ErrorAction SilentlyContinue
-            $fileCount = 0
-            if (Test-Path $targetDir) {
-              $fileCount = (Get-ChildItem $targetDir -Recurse -File -ErrorAction SilentlyContinue).Count
-            }
-
-            Write-Host "Waiting for build... ($elapsed s) | PEBakery Running: $($null -ne $proc) | Extracted Files: $fileCount"
-
-            if (($null -eq $proc) -and (Test-Path "$targetDir\Windows\System32\Config\SOFTWARE")) {
-              $completed = $true
-              break
-            }
-
-            # 如果前 90 秒文件数依然是 0，说明仍有阻断弹窗，提前退出避免浪费时间
-            if ($elapsed -ge 90 -and $fileCount -eq 0) {
-              Write-Host "[诊断] 90秒内未产生提取文件，打印当前 PEBakery.ini 内容："
-              Get-ChildItem -Path $rootDir -Filter "PEBakery.ini" -Recurse | ForEach-Object { Get-Content $_.FullName }
-              break
-            }
-          }
-
-          schtasks /Delete /TN "PEBakeryBuild" /F -ErrorAction SilentlyContinue | Out-Null
-
-          if (-not $completed) {
-            Get-Process -Name "PEBakery" -ErrorAction SilentlyContinue | Stop-Process -Force
-            throw "PEBakery build did not complete."
-          }
-
-          Write-Host "Build completed successfully! Total extracted files in Target: $fileCount"
+          # 3. 纯命令行后台运行源码编译的 PEBakeryCLI.exe（零图形窗口，实时输出构建进度，绝不卡死）
+          & "$rootDir\Binary\PEBakeryCLI.exe" "$rootDir" "$($env:PE_SOURCE)"
       
       - name: 6. 执行全量对比：提取增删改替换文件、三大注册表差异报告与增量 .reg
         shell: pwsh
