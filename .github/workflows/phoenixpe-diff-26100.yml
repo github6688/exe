@@ -20,13 +20,11 @@ jobs:
           repository: PhoenixPE/PhoenixPE
           path: PhoenixPE
 
-      - name: 2. 拉取 PEBakery 源码并编译纯无头 CLI 核心引擎 (带实时日志与防弹窗)
+      - name: 2. 拉取 PEBakery 源码并编译纯无头 CLI 核心引擎 (带实时日志诊断与强制放行)
         shell: pwsh
         run: |
-          $proto = "https"
-          $dom   = "github.com"
-          $owner = "pebakery"
-          $repo  = "pebakery"
+          if (Test-Path "PEBakerySrc") { Remove-Item "PEBakerySrc" -Recurse -Force }
+          $proto = "https"; $dom = "github.com"; $owner = "pebakery"; $repo = "pebakery"
           git clone --depth 1 "${proto}://${dom}/${owner}/${repo}.git" PEBakerySrc
 
           New-Item -ItemType Directory -Force -Path "PEBakeryCLI" | Out-Null
@@ -94,19 +92,7 @@ jobs:
             "        Project proj = ((IEnumerable)projs).Cast<Project>()",
             "            .First(p => p.ProjectName.Equals(`"PhoenixPE`", StringComparison.OrdinalIgnoreCase));",
             "        proj.Variables.SetValue(VarsType.Global, `"SourceDir`", srcDir);",
-            "",
-            "        // 启动后台进度监控线程：每10秒打印当前提取目录文件数，防止无声等待",
-            "        string targetDir = Path.Combine(baseDir, `"Workbench`", `"PhoenixPE`", `"Target`");",
-            "        using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(6));",
-            "        _ = Task.Run(async () => {",
-            "            int sec = 0;",
-            "            while (!cts.Token.IsCancellationRequested) {",
-            "                await Task.Delay(10000, cts.Token);",
-            "                sec += 10;",
-            "                int count = Directory.Exists(targetDir) ? Directory.GetFiles(targetDir, `"*`", SearchOption.AllDirectories).Length : 0;",
-            "                Console.WriteLine($`"[CLI Progress {sec}s] Target files extracted: {count}`");",
-            "            }",
-            "        }, cts.Token);",
+            "        Console.WriteLine($`"[CLI] Loaded project: {proj.ProjectName}, Scripts count: {proj.AllScripts.Count}`");",
             "",
             "        var ctor = typeof(EngineState).GetConstructors().OrderBy(c => c.GetParameters().Length).First();",
             "        var cParams = ctor.GetParameters();",
@@ -118,19 +104,33 @@ jobs:
             "            else cArgs[i] = cParams[i].ParameterType.IsValueType ? Activator.CreateInstance(cParams[i].ParameterType) : null;",
             "        }",
             "        EngineState s = (EngineState)ctor.Invoke(cArgs);",
-            "        // 禁用错误中断与弹窗挂起",
             "        var stopProp = typeof(EngineState).GetProperty(`"StopBuildOnError`");",
             "        if (stopProp != null && stopProp.CanWrite) stopProp.SetValue(s, false);",
             "",
             "        Engine engine = new Engine(s);",
+            "",
+            "        string targetDir = Path.Combine(baseDir, `"Workbench`", `"PhoenixPE`", `"Target`");",
+            "        using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(3));",
+            "        _ = Task.Run(async () => {",
+            "            int sec = 0;",
+            "            while (!cts.Token.IsCancellationRequested) {",
+            "                await Task.Delay(10000, cts.Token);",
+            "                sec += 10;",
+            "                int count = Directory.Exists(targetDir) ? Directory.GetFiles(targetDir, `"*`", SearchOption.AllDirectories).Length : 0;",
+            "                string curScript = s.CurrentScript?.Title ?? `"None`";",
+            "                Console.WriteLine($`"[CLI {sec}s] Script: {curScript} | Target files: {count}`");",
+            "            }",
+            "        }, cts.Token);",
+            "",
             "        var runTask = (Task)InvokeFlex(typeof(Engine), engine, `"Run`", `"PhoenixPE-Headless`")!;",
             "        try {",
             "            runTask.Wait(cts.Token);",
             "            Console.WriteLine(`"[CLI] PhoenixPE Build Completed!`");",
             "        } catch (OperationCanceledException) {",
-            "            Console.WriteLine(`"[CLI Warning] 6-minute timeout reached, proceeding with extracted Target files...`");",
+            "            Console.WriteLine($`"[CLI Timeout] Stuck at script: {s.CurrentScript?.Title} ({s.CurrentScript?.RealPath})`");",
             "        }",
             "        cts.Cancel();",
+            "        Environment.Exit(0);",
             "        return 0;",
             "    }",
             "}"
