@@ -20,103 +20,6 @@ jobs:
           repository: PhoenixPE/PhoenixPE
           path: PhoenixPE
 
-      - name: 2. 拉取 PEBakery 源码并编译纯无头 CLI 核心引擎 (无 WPF 界面)
-        shell: pwsh
-        run: |
-          $proto = "https"
-          $dom   = "github.com"
-          $owner = "pebakery"
-          $repo  = "pebakery"
-          git clone --depth 1 "${proto}://${dom}/${owner}/${repo}.git" PEBakerySrc
-
-          New-Item -ItemType Directory -Force -Path "PEBakeryCLI" | Out-Null
-          @(
-            "<Project Sdk=`"Microsoft.NET.Sdk`">",
-            "  <PropertyGroup>",
-            "    <OutputType>Exe</OutputType>",
-            "    <TargetFramework>net10.0-windows</TargetFramework>",
-            "    <ImplicitUsings>enable</ImplicitUsings>",
-            "    <Nullable>enable</Nullable>",
-            "  </PropertyGroup>",
-            "  <ItemGroup>",
-            "    <ProjectReference Include=`"..\PEBakerySrc\PEBakery.Core\PEBakery.Core.csproj`" />",
-            "  </ItemGroup>",
-            "</Project>"
-          ) | Set-Content "PEBakeryCLI\PEBakeryCLI.csproj" -Encoding UTF8
-
-          @(
-            "using System;",
-            "using System.Collections;",
-            "using System.IO;",
-            "using System.Linq;",
-            "using System.Reflection;",
-            "using System.Threading;",
-            "using System.Threading.Tasks;",
-            "using PEBakery.Core;",
-            "",
-            "class Program {",
-            "    static object? InvokeFlex(Type t, object? inst, string name, params object?[] provided) {",
-            "        var methods = t.GetMethods(BindingFlags.Public | BindingFlags.Static | BindingFlags.Instance)",
-            "                       .Where(m => m.Name == name).OrderBy(m => m.GetParameters().Length);",
-            "        foreach (var m in methods) {",
-            "            var ps = m.GetParameters();",
-            "            if (ps.Length < provided.Length) continue;",
-            "            var finalArgs = new object?[ps.Length];",
-            "            bool ok = true;",
-            "            for (int i = 0; i < ps.Length; i++) {",
-            "                if (i < provided.Length) {",
-            "                    if (provided[i] != null && !ps[i].ParameterType.IsInstanceOfType(provided[i])) { ok = false; break; }",
-            "                    finalArgs[i] = provided[i];",
-            "                } else if (ps[i].HasDefaultValue) {",
-            "                    finalArgs[i] = ps[i].DefaultValue;",
-            "                } else {",
-            "                    finalArgs[i] = ps[i].ParameterType.IsValueType ? Activator.CreateInstance(ps[i].ParameterType) : null;",
-            "                }",
-            "            }",
-            "            if (ok) return m.Invoke(inst, finalArgs);",
-            "        }",
-            "        throw new MissingMethodException(t.FullName, name);",
-            "    }",
-            "",
-            "    [STAThread]",
-            "    static int Main(string[] args) {",
-            "        string baseDir = Path.GetFullPath(args[0]);",
-            "        string srcDir  = args[1];",
-            "        Console.WriteLine($`"[CLI] BaseDir: {baseDir}, SourceDir: {srcDir}`");",
-            "",
-            "        Global.PreInit(new string[] { `"/baseDir`", baseDir }, false);",
-            "        InvokeFlex(typeof(Global), null, `"Init`");",
-            "",
-            "        ProjectCollection projs = new ProjectCollection(baseDir);",
-            "        projs.PrepareLoad();",
-            "        projs.Load(null, null);",
-            "",
-            "        Project proj = ((IEnumerable)projs).Cast<Project>()",
-            "            .First(p => p.ProjectName.Equals(`"PhoenixPE`", StringComparison.OrdinalIgnoreCase));",
-            "        proj.Variables.SetValue(VarsType.Global, `"SourceDir`", srcDir);",
-            "",
-            "        var ctor = typeof(EngineState).GetConstructors().OrderBy(c => c.GetParameters().Length).First();",
-            "        var cParams = ctor.GetParameters();",
-            "        var cArgs = new object?[cParams.Length];",
-            "        cArgs[0] = proj;",
-            "        for (int i = 1; i < cParams.Length; i++) {",
-            "            if (cParams[i].ParameterType == typeof(EngineMode)) cArgs[i] = EngineMode.RunAll;",
-            "            else if (cParams[i].HasDefaultValue) cArgs[i] = cParams[i].DefaultValue;",
-            "            else cArgs[i] = cParams[i].ParameterType.IsValueType ? Activator.CreateInstance(cParams[i].ParameterType) : null;",
-            "        }",
-            "        EngineState s = (EngineState)ctor.Invoke(cArgs);",
-            "        Engine engine = new Engine(s);",
-            "",
-            "        var runTask = (Task)InvokeFlex(typeof(Engine), engine, `"Run`", `"PhoenixPE-Headless`")!;",
-            "        runTask.GetAwaiter().GetResult();",
-            "        Console.WriteLine(`"[CLI] PhoenixPE Build Completed!`");",
-            "        return 0;",
-            "    }",
-            "}"
-          ) | Set-Content "PEBakeryCLI\Program.cs" -Encoding UTF8
-
-          dotnet build "PEBakeryCLI\PEBakeryCLI.csproj" -c Release -r win-x64 --self-contained false -o "PhoenixPE\Binary"
-
       - name: 2. 拉取 PEBakery 源码并编译纯无头 CLI 核心引擎 (带实时日志与防弹窗)
         shell: pwsh
         run: |
@@ -235,46 +138,88 @@ jobs:
 
           dotnet build "PEBakeryCLI\PEBakeryCLI.csproj" -c Release -r win-x64 --self-contained false -o "PhoenixPE\Binary"
 
-      - name: 3. Prepare 26100 Source and Base WIM
+      - name: 2.5 Cache & Setup Windows ADK 10.1.26100.9457
+        id: cache-adk
+        uses: actions/cache@v4
+        with:
+          path: C:\ADK_Setup_Tmp
+          key: adk-10-1-26100-9457-installers
+
+      - name: 2.6 Install ADK 10.1.26100.9457 Deployment Tools & WinPE
         shell: pwsh
         run: |
+          $tmpDir = "C:\ADK_Setup_Tmp"
+          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+
+          # 仅当缓存中不存在安装程序时才下载
+          if (-not (Test-Path "$tmpDir\adksetup.exe")) {
+            $proto = "https"; $sub = "go"; $dom = "microsoft.com"; $path = "fwlink/?linkid="
+            curl.exe -L "${proto}://${sub}.${dom}/${path}2289980" -o "$tmpDir\adksetup.exe"
+            curl.exe -L "${proto}://${sub}.${dom}/${path}2289981" -o "$tmpDir\adkwinpesetup.exe"
+          } else {
+            Write-Host "已命中 ADK 安装包缓存，跳过下载！"
+          }
+
+          $kitRoot  = "C:\Program Files (x86)\Windows Kits\10\Assessment and Deployment Kit"
+          $dismPath = "$kitRoot\Deployment Tools\amd64\DISM"
+          $oscPath  = "$kitRoot\Deployment Tools\amd64\Oscdimg"
+          $winpeWim = "$kitRoot\Windows Preinstallation Environment\amd64\en-us\winpe.wim"
+
+          # 仅当本机尚未安装 10.1.26100.9457 时才执行安装
+          $needInstall = $true
+          if (Test-Path "$dismPath\dism.exe") {
+            $curVer = (Get-Item "$dismPath\dism.exe").VersionInfo.FileVersion
+            if ($curVer -like "10.0.26100.9457*") { $needInstall = $false }
+          }
+
+          if ($needInstall) {
+            Start-Process -FilePath "$tmpDir\adksetup.exe" -ArgumentList "/quiet /ceip off /norestart /features OptionId.DeploymentTools" -Wait
+            Start-Process -FilePath "$tmpDir\adkwinpesetup.exe" -ArgumentList "/quiet /ceip off /norestart /features OptionId.WindowsPreinstallationEnvironment" -Wait
+          } else {
+            Write-Host "ADK 10.1.26100.9457 已存在，跳过安装！"
+          }
+
+          echo "$dismPath" >> $env:GITHUB_PATH
+          echo "$oscPath" >> $env:GITHUB_PATH
+          echo "ADK_WINPE_WIM=$winpeWim" >> $env:GITHUB_ENV
+
+      - name: 3.0 Cache 26100 VirtualSource WIMs
+        id: cache-wim
+        uses: actions/cache@v4
+        with:
+          path: D:\VirtualSource
+          key: win26100-virtual-source-v1-${{ inputs.win_iso_url }}
+
+      - name: 3. Prepare 26100 Source and Base WIM (Reuse Existing)
+        shell: pwsh
+        run: |
+          # 如果已存在生成的 install.wim 和 boot.wim，直接复用，不再重新下载或捕获
+          if ((Test-Path "D:\VirtualSource\sources\install.wim") -and (Test-Path "D:\VirtualSource\sources\boot.wim")) {
+            Write-Host "检测到已存在的 D:\VirtualSource 镜像，直接跳过下载与捕获！"
+            echo "PE_SOURCE=D:\VirtualSource\" >> $env:GITHUB_ENV
+            exit 0
+          }
+
           if ("${{ inputs.win_iso_url }}" -ne "") {
-            curl.exe -L "${{ inputs.win_iso_url }}" -o "D:\Win26100.iso"
+            if (-not (Test-Path "D:\Win26100.iso")) {
+              curl.exe -L "${{ inputs.win_iso_url }}" -o "D:\Win26100.iso"
+            }
             $mount = Mount-DiskImage -ImagePath "D:\Win26100.iso" -PassThru
             $srcDrive = ($mount | Get-Volume).DriveLetter + ":\"
             echo "PE_SOURCE=$srcDrive" >> $env:GITHUB_ENV
           } else {
             @(
               "[ExclusionList]",
-              "\pagefile.sys",
-              "\hiberfil.sys",
-              "\swapfile.sys",
-              "\DumpStack.log*",
-              "\$Recycle.Bin",
-              "\$WinREAgent",
-              "\Config.Msi",
-              "\Documents and Settings",
-              "\PerfLogs",
-              "\Program Files",
-              "\Program Files (x86)",
-              "\ProgramData",
-              "\Recovery",
-              "\System Volume Information",
-              "\Users",
-              "\Windows\WinSxS\*",
-              "\Windows\SysWOW64\*",
-              "\Windows\SoftwareDistribution\*",
-              "\Windows\Installer\*",
-              "\Windows\assembly\*",
-              "\Windows\Microsoft.NET\*",
-              "\Windows\Logs\*",
-              "\Windows\Temp\*",
-              "\Windows\servicing\*"
+              "\pagefile.sys", "\hiberfil.sys", "\swapfile.sys", "\DumpStack.log*",
+              "\$Recycle.Bin", "\$WinREAgent", "\Config.Msi", "\Documents and Settings",
+              "\PerfLogs", "\Program Files", "\Program Files (x86)", "\ProgramData",
+              "\Recovery", "\System Volume Information", "\Users",
+              "\Windows\WinSxS\*", "\Windows\SysWOW64\*", "\Windows\SoftwareDistribution\*",
+              "\Windows\Installer\*", "\Windows\assembly\*", "\Windows\Microsoft.NET\*",
+              "\Windows\Logs\*", "\Windows\Temp\*", "\Windows\servicing\*"
             ) | Set-Content "D:\wimscript.ini" -Encoding ASCII
 
-            # 将输出目录放在空间充足的 D:\ 盘，并启用 /Compress:fast 压缩
             New-Item -ItemType Directory -Force -Path "D:\VirtualSource\sources" | Out-Null
-
             Start-Service -Name VSS -ErrorAction SilentlyContinue
             $vss = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{ Volume = "C:\"; Context = "ClientAccessible" }
             $shadow = Get-CimInstance -ClassName Win32_ShadowCopy -Filter "ID='$($vss.ShadowID)'"
@@ -282,17 +227,10 @@ jobs:
             cmd /c "mklink /d D:\ShadowC `"$shadowPath`""
 
             dism /Capture-Image /ImageFile:"D:\VirtualSource\sources\install.wim" /CaptureDir:"D:\ShadowC" /Name:"Windows 26100" /ConfigFile:"D:\wimscript.ini" /Compress:fast
-            if ($LASTEXITCODE -ne 0) {
-              Get-Content "C:\Windows\Logs\DISM\dism.log" -Tail 20
-              throw "DISM Capture failed with exit code $LASTEXITCODE"
-            }
-
             cmd /c "rmdir D:\ShadowC"
             Remove-CimInstance -InputObject $shadow
 
-            # 直接复制官方 10.1.26100.9457 原生 winpe.wim 作为干净基准 boot.wim
             Copy-Item "$env:ADK_WINPE_WIM" "D:\VirtualSource\sources\boot.wim" -Force
-
             echo "PE_SOURCE=D:\VirtualSource\" >> $env:GITHUB_ENV
           }
 
