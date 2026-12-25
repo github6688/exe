@@ -1,0 +1,483 @@
+name: PhoenixPE 26100 Delta Diff (Files & Registry)
+
+on:
+  workflow_dispatch:
+    inputs:
+      win_iso_url:
+        description: '可选：26100 原版 Windows 11/Server 2025 ISO 直链（留空则自动用云端 26100 生成源）'
+        required: false
+        default: ''
+        type: string
+
+jobs:
+  extract-diff:
+    runs-on: windows-2025 # 固定使用 Build 26100 环境
+
+    steps:
+      - name: 1. 拉取 PhoenixPE 官方源码
+        uses: actions/checkout@v4
+        with:
+          repository: PhoenixPE/PhoenixPE
+          path: PhoenixPE
+
+      - name: 2. 编译纯命令行 PhoenixPE 脚本提取引擎 (零 WPF 依赖)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "PureCLI" | Out-Null
+          @(
+            "<Project Sdk=`"Microsoft.NET.Sdk`">",
+            "  <PropertyGroup>",
+            "    <OutputType>Exe</OutputType>",
+            "    <TargetFramework>net10.0</TargetFramework>",
+            "    <ImplicitUsings>enable</ImplicitUsings>",
+            "    <Nullable>enable</Nullable>",
+            "  </PropertyGroup>",
+            "</Project>"
+          ) | Set-Content "PureCLI\PureCLI.csproj" -Encoding UTF8
+
+          @(
+            "using System;",
+            "using System.Collections.Generic;",
+            "using System.Diagnostics;",
+            "using System.IO;",
+            "using System.Linq;",
+            "using System.Text;",
+            "using System.Text.RegularExpressions;",
+            "",
+            "class Program {",
+            "    static Dictionary<string, string> Vars = new(StringComparer.OrdinalIgnoreCase);",
+            "",
+            "    static string Expand(string input) {",
+            "        if (string.IsNullOrEmpty(input)) return input;",
+            "        string prev;",
+            "        int guard = 0;",
+            "        do {",
+            "            prev = input;",
+            "            input = Regex.Replace(input, @`"%([^%]+)%`", m => Vars.TryGetValue(m.Groups[1].Value, out var v) ? v : m.Value);",
+            "        } while (prev != input && ++guard < 10);",
+            "        return input.Trim('`"');",
+            "    }",
+            "",
+            "    static List<string> SplitArgs(string line) {",
+            "        var res = new List<string>();",
+            "        var sb = new StringBuilder();",
+            "        bool inQ = false;",
+            "        foreach (char c in line) {",
+            "            if (c == '`"' ) { inQ = !inQ; sb.Append(c); }",
+            "            else if (c == ',' && !inQ) { res.Add(sb.ToString().Trim()); sb.Clear(); }",
+            "            else sb.Append(c);",
+            "        }",
+            "        res.Add(sb.ToString().Trim());",
+            "        return res;",
+            "    }",
+            "",
+            "    static void CopyWithMui(string srcMount, string targetDir, string relPath) {",
+            "        relPath = relPath.TrimStart('\\');",
+            "        if (!relPath.StartsWith(`"Windows`", StringComparison.OrdinalIgnoreCase)) relPath = Path.Combine(`"Windows\\System32`", relPath);",
+            "        string sFile = Path.Combine(srcMount, relPath);",
+            "        string dFile = Path.Combine(targetDir, relPath);",
+            "        if (File.Exists(sFile)) {",
+            "            Directory.CreateDirectory(Path.GetDirectoryName(dFile)!);",
+            "            File.Copy(sFile, dFile, true);",
+            "            string fName = Path.GetFileName(sFile);",
+            "            string sParent = Path.GetDirectoryName(sFile)!;",
+            "            string dParent = Path.GetDirectoryName(dFile)!;",
+            "            foreach (var lang in new[] { `"zh-CN`", `"en-US`" }) {",
+            "                string muiS = Path.Combine(sParent, lang, fName + `".mui`");",
+            "                if (File.Exists(muiS)) {",
+            "                    string muiD = Path.Combine(dParent, lang, fName + `".mui`");",
+            "                    Directory.CreateDirectory(Path.GetDirectoryName(muiD)!);",
+            "                    File.Copy(muiS, muiD, true);",
+            "                }",
+            "            }",
+            "        }",
+            "    }",
+            "",
+            "    static void RunCmd(string exe, string args) {",
+            "        var p = Process.Start(new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = true })!;",
+            "        p.WaitForExit();",
+            "    }",
+            "",
+            "    static int Main(string[] args) {",
+            "        string rootDir = Path.GetFullPath(args[0]);",
+            "        string srcDir  = args[1];",
+            "        string projDir = Path.Combine(rootDir, `"Projects`", `"PhoenixPE`");",
+            "        string targetDir = Path.Combine(rootDir, `"Workbench`", `"PhoenixPE`", `"Target`");",
+            "        string srcMount  = `"D:\\PE_Work\\SrcMount`";",
+            "        Directory.CreateDirectory(targetDir);",
+            "        Directory.CreateDirectory(srcMount);",
+            "",
+            "        Console.WriteLine(`"[PureCLI] 1. Applying base 26100.9457 boot.wim...`");",
+            "        RunCmd(`"dism`", $`"/Apply-Image /ImageFile:\`"{Path.Combine(srcDir, `"sources\\boot.wim`")}\`" /Index:1 /ApplyDir:\`"{targetDir}\`"`");",
+            "",
+            "        Console.WriteLine(`"[PureCLI] 2. Mounting 26100 install.wim...`");",
+            "        RunCmd(`"dism`", $`"/Mount-Wim /WimFile:\`"{Path.Combine(srcDir, `"sources\\install.wim`")}\`" /Index:1 /MountDir:\`"{srcMount}\`" /ReadOnly`");",
+            "",
+            "        Vars[`"BaseDir`"] = rootDir; Vars[`"ProjectDir`"] = projDir;",
+            "        Vars[`"SourceDir`"] = srcMount; Vars[`"InstallSrc`"] = srcMount;",
+            "        Vars[`"TargetDir`"] = targetDir; Vars[`"WindowsDir`"] = Path.Combine(targetDir, `"Windows`");",
+            "        Vars[`"SystemRoot`"] = Path.Combine(targetDir, `"Windows`"); Vars[`"Target_Win`"] = Path.Combine(targetDir, `"Windows`");",
+            "        Vars[`"Target_Sys`"] = Path.Combine(targetDir, `"Windows\\System32`");",
+            "        Vars[`"PE_Programs`"] = Path.Combine(targetDir, `"Program Files`");",
+            "        Vars[`"RegSoftware`"] = `"HKLM\\PE_SOFT`"; Vars[`"RegDefault`"] = `"HKLM\\PE_USER`"; Vars[`"RegSystem`"] = `"HKLM\\PE_SYS`";",
+            "",
+            "        RunCmd(`"reg`", $`"load HKLM\\PE_SOFT \`"{targetDir}\\Windows\\System32\\Config\\SOFTWARE\`"`");",
+            "        RunCmd(`"reg`", $`"load HKLM\\PE_USER \`"{targetDir}\\Windows\\System32\\Config\\DEFAULT\`"`");",
+            "        RunCmd(`"reg`", $`"load HKLM\\PE_SYS  \`"{targetDir}\\Windows\\System32\\Config\\SYSTEM\`"`");",
+            "",
+            "        Console.WriteLine(`"[PureCLI] 3. Parsing and executing PhoenixPE official scripts...`");",
+            "        var scripts = Directory.GetFiles(projDir, `"*.script`", SearchOption.AllDirectories).OrderBy(x => x).ToList();",
+            "        int fileOps = 0, regOps = 0;",
+            "        foreach (var sc in scripts) {",
+            "            var lines = File.ReadAllLines(sc);",
+            "            bool selected = lines.Any(l => l.Trim().Equals(`"Selected=True`", StringComparison.OrdinalIgnoreCase));",
+            "            if (!selected) continue;",
+            "            Console.WriteLine($`"  -> Executing: {Path.GetRelativePath(projDir, sc)}`");",
+            "            foreach (var raw in lines) {",
+            "                string line = raw.Trim();",
+            "                if (line.StartsWith(`"//`") || line.StartsWith(`"#`") || line.StartsWith(`";`") || !line.Contains(',')) continue;",
+            "                var p = SplitArgs(line);",
+            "                string cmd = p[0];",
+            "                if (cmd.Equals(`"Set`", StringComparison.OrdinalIgnoreCase) && p.Count >= 3) {",
+            "                    Vars[Expand(p[1]).Trim('%')] = Expand(p[2]);",
+            "                } else if ((cmd.Equals(`"RequireFile`", StringComparison.OrdinalIgnoreCase) || cmd.Equals(`"RequireFileEx`", StringComparison.OrdinalIgnoreCase)) && p.Count >= 2) {",
+            "                    CopyWithMui(srcMount, targetDir, Expand(p[1])); fileOps++;",
+            "                } else if ((cmd.Equals(`"FileCopy`", StringComparison.OrdinalIgnoreCase) || cmd.Equals(`"FileCopyEx`", StringComparison.OrdinalIgnoreCase)) && p.Count >= 3) {",
+            "                    string s = Expand(p[1]), d = Expand(p[2]);",
+            "                    if (File.Exists(s)) {",
+            "                        string dst = Directory.Exists(d) ? Path.Combine(d, Path.GetFileName(s)) : d;",
+            "                        Directory.CreateDirectory(Path.GetDirectoryName(dst)!);",
+            "                        File.Copy(s, dst, true); fileOps++;",
+            "                    }",
+            "                } else if (cmd.Equals(`"RegWrite`", StringComparison.OrdinalIgnoreCase) && p.Count >= 5) {",
+            "                    string hive = Expand(p[1]), type = Expand(p[2]), key = Expand(p[3]), valName = Expand(p[4]), valData = p.Count >= 6 ? Expand(p[5]) : `"`";",
+            "                    string regType = type switch { `"0x1`" => `"REG_SZ`", `"0x2`" => `"REG_EXPAND_SZ`", `"0x3`" => `"REG_BINARY`", `"0x4`" => `"REG_DWORD`", `"0x7`" => `"REG_MULTI_SZ`", _ => `"REG_SZ`" };",
+            "                    string vArg = string.IsNullOrEmpty(valName) ? `"/ve`" : $`"/v \`"{valName}\`"`";",
+            "                    RunCmd(`"reg`", $`"add \`"{hive}\\{key}\`" {vArg} /t {regType} /d \`"{valData}\`" /f`"); regOps++;",
+            "                }",
+            "            }",
+            "        }",
+            "",
+            "        RunCmd(`"reg`", `"unload HKLM\\PE_SOFT`");",
+            "        RunCmd(`"reg`", `"unload HKLM\\PE_USER`");",
+            "        RunCmd(`"reg`", `"unload HKLM\\PE_SYS`");",
+            "        RunCmd(`"dism`", $`"/Unmount-Wim /MountDir:\`"{srcMount}\`" /Discard`");",
+            "        Console.WriteLine($`"[PureCLI] Done! Executed file ops: {fileOps}, reg ops: {regOps}`");",
+            "        return 0;",
+            "    }",
+            "}"
+          ) | Set-Content "PureCLI\Program.cs" -Encoding UTF8
+
+          dotnet build "PureCLI\PureCLI.csproj" -c Release -o "PhoenixPE\Binary"
+
+      - name: 2.5 Cache & Setup Windows ADK 10.1.26100.9457
+        id: cache-adk
+        uses: actions/cache@v4
+        with:
+          path: C:\ADK_Setup_Tmp
+          key: adk-10-1-26100-9457-installers
+
+      - name: 2.6 Install ADK 10.1.26100.9457 Deployment Tools & WinPE
+        shell: pwsh
+        run: |
+          $tmpDir = "C:\ADK_Setup_Tmp"
+          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+
+          # 仅当缓存中不存在安装程序时才下载
+          if (-not (Test-Path "$tmpDir\adksetup.exe")) {
+            $proto = "https"; $sub = "go"; $dom = "microsoft.com"; $path = "fwlink/?linkid="
+            curl.exe -L "${proto}://${sub}.${dom}/${path}2289980" -o "$tmpDir\adksetup.exe"
+            curl.exe -L "${proto}://${sub}.${dom}/${path}2289981" -o "$tmpDir\adkwinpesetup.exe"
+          } else {
+            Write-Host "已命中 ADK 安装包缓存，跳过下载！"
+          }
+
+          $kitRoot  = "C:\Program Files (x86)\Windows Kits\10\Assessment and Deployment Kit"
+          $dismPath = "$kitRoot\Deployment Tools\amd64\DISM"
+          $oscPath  = "$kitRoot\Deployment Tools\amd64\Oscdimg"
+          $winpeWim = "$kitRoot\Windows Preinstallation Environment\amd64\en-us\winpe.wim"
+
+          # 仅当本机尚未安装 10.1.26100.9457 时才执行安装
+          $needInstall = $true
+          if (Test-Path "$dismPath\dism.exe") {
+            $curVer = (Get-Item "$dismPath\dism.exe").VersionInfo.FileVersion
+            if ($curVer -like "10.0.26100.9457*") { $needInstall = $false }
+          }
+
+          if ($needInstall) {
+            Start-Process -FilePath "$tmpDir\adksetup.exe" -ArgumentList "/quiet /ceip off /norestart /features OptionId.DeploymentTools" -Wait
+            Start-Process -FilePath "$tmpDir\adkwinpesetup.exe" -ArgumentList "/quiet /ceip off /norestart /features OptionId.WindowsPreinstallationEnvironment" -Wait
+          } else {
+            Write-Host "ADK 10.1.26100.9457 已存在，跳过安装！"
+          }
+
+          echo "$dismPath" >> $env:GITHUB_PATH
+          echo "$oscPath" >> $env:GITHUB_PATH
+          echo "ADK_WINPE_WIM=$winpeWim" >> $env:GITHUB_ENV
+
+      - name: 3.0 Cache 26100 VirtualSource WIMs
+        id: cache-wim
+        uses: actions/cache@v4
+        with:
+          path: D:\VirtualSource
+          key: win26100-virtual-source-v1-${{ inputs.win_iso_url }}
+
+      - name: 3. Prepare 26100 Source and Base WIM (Reuse Existing)
+        shell: pwsh
+        run: |
+          # 如果已存在生成的 install.wim 和 boot.wim，直接复用，不再重新下载或捕获
+          if ((Test-Path "D:\VirtualSource\sources\install.wim") -and (Test-Path "D:\VirtualSource\sources\boot.wim")) {
+            Write-Host "检测到已存在的 D:\VirtualSource 镜像，直接跳过下载与捕获！"
+            echo "PE_SOURCE=D:\VirtualSource\" >> $env:GITHUB_ENV
+            exit 0
+          }
+
+          if ("${{ inputs.win_iso_url }}" -ne "") {
+            if (-not (Test-Path "D:\Win26100.iso")) {
+              curl.exe -L "${{ inputs.win_iso_url }}" -o "D:\Win26100.iso"
+            }
+            $mount = Mount-DiskImage -ImagePath "D:\Win26100.iso" -PassThru
+            $srcDrive = ($mount | Get-Volume).DriveLetter + ":\"
+            echo "PE_SOURCE=$srcDrive" >> $env:GITHUB_ENV
+          } else {
+            @(
+              "[ExclusionList]",
+              "\pagefile.sys", "\hiberfil.sys", "\swapfile.sys", "\DumpStack.log*",
+              "\$Recycle.Bin", "\$WinREAgent", "\Config.Msi", "\Documents and Settings",
+              "\PerfLogs", "\Program Files", "\Program Files (x86)", "\ProgramData",
+              "\Recovery", "\System Volume Information", "\Users",
+              "\Windows\WinSxS\*", "\Windows\SysWOW64\*", "\Windows\SoftwareDistribution\*",
+              "\Windows\Installer\*", "\Windows\assembly\*", "\Windows\Microsoft.NET\*",
+              "\Windows\Logs\*", "\Windows\Temp\*", "\Windows\servicing\*"
+            ) | Set-Content "D:\wimscript.ini" -Encoding ASCII
+
+            New-Item -ItemType Directory -Force -Path "D:\VirtualSource\sources" | Out-Null
+            Start-Service -Name VSS -ErrorAction SilentlyContinue
+            $vss = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{ Volume = "C:\"; Context = "ClientAccessible" }
+            $shadow = Get-CimInstance -ClassName Win32_ShadowCopy -Filter "ID='$($vss.ShadowID)'"
+            $shadowPath = $shadow.DeviceObject + "\"
+            cmd /c "mklink /d D:\ShadowC `"$shadowPath`""
+
+            dism /Capture-Image /ImageFile:"D:\VirtualSource\sources\install.wim" /CaptureDir:"D:\ShadowC" /Name:"Windows 26100" /ConfigFile:"D:\wimscript.ini" /Compress:fast
+            cmd /c "rmdir D:\ShadowC"
+            Remove-CimInstance -InputObject $shadow
+
+            Copy-Item "$env:ADK_WINPE_WIM" "D:\VirtualSource\sources\boot.wim" -Force
+            echo "PE_SOURCE=D:\VirtualSource\" >> $env:GITHUB_ENV
+          }
+
+      - name: 4. 录制原始干净 WinPE 基线快照 (文件列表与三大注册表单元)
+        shell: pwsh
+        run: |
+          $baseDir = "D:\PE_Work\Baseline"
+          New-Item -ItemType Directory -Force -Path "$baseDir\Mount", "$baseDir\Reg" | Out-Null
+
+          $wimPath = Join-Path $env:PE_SOURCE "sources\boot.wim"
+          dism /Mount-Wim /WimFile:"$wimPath" /index:1 /MountDir:"$baseDir\Mount" /ReadOnly
+
+          $baseFiles = @{}
+          Get-ChildItem "$baseDir\Mount" -Recurse -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            $rel = $_.FullName.Substring("$baseDir\Mount".Length)
+            $hashObj = Get-FileHash $_.FullName -Algorithm MD5 -ErrorAction SilentlyContinue
+            if ($hashObj) { $baseFiles[$rel] = $hashObj.Hash }
+          }
+          $baseFiles | Export-Clixml "$baseDir\BaseFiles.xml"
+
+          reg load HKLM\BASE_SOFT "$baseDir\Mount\Windows\System32\Config\SOFTWARE"
+          reg load HKLM\BASE_USER "$baseDir\Mount\Windows\System32\Config\DEFAULT"
+          reg load HKLM\BASE_SYS  "$baseDir\Mount\Windows\System32\Config\SYSTEM"
+          reg export "HKLM\BASE_SOFT" "$baseDir\Reg\BASE_SOFT.reg" /y
+          reg export "HKLM\BASE_USER" "$baseDir\Reg\BASE_USER.reg" /y
+          reg export "HKLM\BASE_SYS"  "$baseDir\Reg\BASE_SYS.reg" /y
+          reg unload HKLM\BASE_SOFT
+          reg unload HKLM\BASE_USER
+          reg unload HKLM\BASE_SYS
+
+          dism /Unmount-Wim /MountDir:"$baseDir\Mount" /Discard
+
+      - name: 5. 运行纯命令行提取引擎执行 PhoenixPE 官方脚本
+        shell: pwsh
+        run: |
+          $rootDir  = (Resolve-Path "PhoenixPE").Path
+          $projDir  = "$rootDir\Projects\PhoenixPE"
+          $projFile = "$projDir\script.project"
+
+          (Get-Content $projFile) -replace '^SourceDir=.*', "SourceDir=$($env:PE_SOURCE)" | Set-Content $projFile
+
+          # 取消第三方软件 (Apps) 与最终打包 (Finalize)，保留 PhoenixPE 官方桌面与任务栏脚本
+          foreach ($dir in @("Applications", "Components", "Drivers", "Finalize", "Media Creation")) {
+            Get-ChildItem -Path "$projDir\$dir" -Filter "*.script" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+              (Get-Content $_.FullName) -replace '^Selected=True', 'Selected=False' | Set-Content $_.FullName
+            }
+          }
+
+          & "$rootDir\Binary\PureCLI.exe" "$rootDir" "$($env:PE_SOURCE)"
+      
+      - name: 6. 执行全量对比：提取增删改替换文件、三大注册表差异报告与增量 .reg
+        shell: pwsh
+        run: |
+          $baseDir   = "D:\PE_Work\Baseline"
+          $targetDir = "PhoenixPE\Workbench\PhoenixPE\Target"
+          if (-not (Test-Path $targetDir)) {
+            throw "未找到 PhoenixPE 构建输出目录: $targetDir"
+          }
+
+          $outPkg        = "D:\PE_Work\PhoenixPE_26100_Delta_Package"
+          $deltaFilesDir = "$outPkg\Added_And_Modified_Files"
+          $deltaRegDir   = "$outPkg\Registry_Changes"
+          New-Item -ItemType Directory -Force -Path $deltaFilesDir, $deltaRegDir | Out-Null
+
+          # --- A. 文件增加、替换(修改)、删除对比 ---
+          $baseFiles = Import-Clixml "$baseDir\BaseFiles.xml"
+          $currFiles = @{}
+          $reportLines = New-Object System.Collections.Generic.List[string]
+          $reportLines.Add("================ PhoenixPE 26100 文件变更报告 (增加 / 替换 / 删除) ================")
+
+          Get-ChildItem "$targetDir" -Recurse -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            $rel = $_.FullName.Substring($targetDir.Length)
+            if ($rel -match '\\Windows\\System32\\Config\\(SOFTWARE|DEFAULT|SYSTEM|SAM|SECURITY)(\.LOG.*)?$') { return }
+
+            $hashObj = Get-FileHash $_.FullName -Algorithm MD5 -ErrorAction SilentlyContinue
+            if (-not $hashObj) { return }
+            $hash = $hashObj.Hash
+            $currFiles[$rel] = $hash
+
+            if (-not $baseFiles.ContainsKey($rel)) {
+              $reportLines.Add("[ADDED 增加]    $rel")
+              $dest = Join-Path $deltaFilesDir $rel
+              New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
+              Copy-Item $_.FullName $dest -Force
+            } elseif ($baseFiles[$rel] -ne $hash) {
+              $reportLines.Add("[REPLACED 替换] $rel")
+              $dest = Join-Path $deltaFilesDir $rel
+              New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
+              Copy-Item $_.FullName $dest -Force
+            }
+          }
+
+          foreach ($rel in ($baseFiles.Keys | Sort-Object)) {
+            if (-not $currFiles.ContainsKey($rel)) {
+              $reportLines.Add("[DELETED 删除]  $rel")
+            }
+          }
+          $reportLines | Set-Content "$outPkg\File_Changes_Report.txt" -Encoding UTF8
+
+          # --- B. 三大注册表配置单元 (SOFTWARE / SYSTEM / DEFAULT) 增删改对比 ---
+          reg load HKLM\NEW_SOFT "$targetDir\Windows\System32\Config\SOFTWARE"
+          reg load HKLM\NEW_USER "$targetDir\Windows\System32\Config\DEFAULT"
+          reg load HKLM\NEW_SYS  "$targetDir\Windows\System32\Config\SYSTEM"
+          reg export "HKLM\NEW_SOFT" "$baseDir\Reg\NEW_SOFT.reg" /y
+          reg export "HKLM\NEW_USER" "$baseDir\Reg\NEW_USER.reg" /y
+          reg export "HKLM\NEW_SYS"  "$baseDir\Reg\NEW_SYS.reg" /y
+          reg unload HKLM\NEW_SOFT
+          reg unload HKLM\NEW_USER
+          reg unload HKLM\NEW_SYS
+
+          function Parse-RegStream($path, $oldPrefix, $newPrefix) {
+            $data = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.Dictionary[string, string]]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            $curKey = ""
+            $reader = [System.IO.StreamReader]::new($path, [System.Text.Encoding]::Unicode)
+            $sb = [System.Text.StringBuilder]::new()
+            while (($line = $reader.ReadLine()) -ne $null) {
+              if ($line.EndsWith("\")) {
+                [void]$sb.Append($line.Substring(0, $line.Length - 1))
+                continue
+              }
+              if ($sb.Length -gt 0) {
+                [void]$sb.Append($line)
+                $fullLine = $sb.ToString()
+                $sb.Clear() | Out-Null
+              } else {
+                $fullLine = $line
+              }
+
+              if ($fullLine.StartsWith("[") -and $fullLine.EndsWith("]")) {
+                $rawKey = $fullLine.Substring(1, $fullLine.Length - 2)
+                if ($rawKey.StartsWith($oldPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                  $curKey = $newPrefix + $rawKey.Substring($oldPrefix.Length)
+                } else {
+                  $curKey = $rawKey
+                }
+                if (-not $data.ContainsKey($curKey)) {
+                  $data[$curKey] = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                }
+              } elseif ($curKey -ne "" -and ($fullLine.StartsWith("@=") -or $fullLine.StartsWith('"'))) {
+                $eqIdx = $fullLine.IndexOf('=')
+                if ($eqIdx -gt 0) {
+                  $vName = $fullLine.Substring(0, $eqIdx)
+                  $vData = $fullLine.Substring($eqIdx + 1)
+                  $data[$curKey][$vName] = $vData
+                }
+              }
+            }
+            $reader.Close()
+            return $data
+          }
+
+          $regDiffReport = New-Object System.Collections.Generic.List[string]
+          $deltaRegLines = New-Object System.Collections.Generic.List[string]
+          $deltaRegLines.Add("Windows Registry Editor Version 5.00`r`n")
+
+          $pairs = @(
+            @{ Base="$baseDir\Reg\BASE_SOFT.reg"; New="$baseDir\Reg\NEW_SOFT.reg"; BaseOld="HKEY_LOCAL_MACHINE\BASE_SOFT"; NewOld="HKEY_LOCAL_MACHINE\NEW_SOFT"; TargetRoot="HKEY_LOCAL_MACHINE\SOFTWARE" },
+            @{ Base="$baseDir\Reg\BASE_USER.reg"; New="$baseDir\Reg\NEW_USER.reg"; BaseOld="HKEY_LOCAL_MACHINE\BASE_USER"; NewOld="HKEY_LOCAL_MACHINE\NEW_USER"; TargetRoot="HKEY_CURRENT_USER" },
+            @{ Base="$baseDir\Reg\BASE_SYS.reg";  New="$baseDir\Reg\NEW_SYS.reg";  BaseOld="HKEY_LOCAL_MACHINE\BASE_SYS";  NewOld="HKEY_LOCAL_MACHINE\NEW_SYS";  TargetRoot="HKEY_LOCAL_MACHINE\SYSTEM" }
+          )
+
+          foreach ($p in $pairs) {
+            $bMap = Parse-RegStream $p.Base $p.BaseOld $p.TargetRoot
+            $nMap = Parse-RegStream $p.New  $p.NewOld  $p.TargetRoot
+
+            foreach ($k in ($nMap.Keys | Sort-Object)) {
+              if (-not $bMap.ContainsKey($k)) {
+                $regDiffReport.Add("[REG ADDED KEY 新增项]   $k")
+                $deltaRegLines.Add("[$k]")
+                foreach ($kv in $nMap[$k].GetEnumerator()) {
+                  $regDiffReport.Add("    + $($kv.Key) = $($kv.Value)")
+                  $deltaRegLines.Add("$($kv.Key)=$($kv.Value)")
+                }
+                $deltaRegLines.Add("")
+              } else {
+                $keyHeaderWritten = $false
+                foreach ($kv in $nMap[$k].GetEnumerator()) {
+                  if (-not $bMap[$k].ContainsKey($kv.Key)) {
+                    $regDiffReport.Add("[REG ADDED VAL 新增值]   $k -> $($kv.Key) = $($kv.Value)")
+                    if (-not $keyHeaderWritten) { $deltaRegLines.Add("[$k]"); $keyHeaderWritten = $true }
+                    $deltaRegLines.Add("$($kv.Key)=$($kv.Value)")
+                  } elseif ($bMap[$k][$kv.Key] -ne $kv.Value) {
+                    $oVal = $bMap[$k][$kv.Key]
+                    $regDiffReport.Add("[REG MODIFIED 修改值]    $k -> $($kv.Key)")
+                    $regDiffReport.Add("    - 旧值: $oVal")
+                    $regDiffReport.Add("    + 新值: $($kv.Value)")
+                    if (-not $keyHeaderWritten) { $deltaRegLines.Add("[$k]"); $keyHeaderWritten = $true }
+                    $deltaRegLines.Add("$($kv.Key)=$($kv.Value)")
+                  }
+                }
+                foreach ($kv in $bMap[$k].GetEnumerator()) {
+                  if (-not $nMap[$k].ContainsKey($kv.Key)) {
+                    $regDiffReport.Add("[REG DELETED VAL 删除值] $k -> $($kv.Key)")
+                    if (-not $keyHeaderWritten) { $deltaRegLines.Add("[$k]"); $keyHeaderWritten = $true }
+                    $deltaRegLines.Add("$($kv.Key)=-")
+                  }
+                }
+                if ($keyHeaderWritten) { $deltaRegLines.Add("") }
+              }
+            }
+
+            foreach ($k in ($bMap.Keys | Sort-Object)) {
+              if (-not $nMap.ContainsKey($k)) {
+                $regDiffReport.Add("[REG DELETED KEY 删除项] $k")
+                $deltaRegLines.Add("[-$k]`r`n")
+              }
+            }
+          }
+
+          $regDiffReport | Set-Content "$deltaRegDir\Registry_Diff_Report.txt" -Encoding UTF8
+          $deltaRegLines | Set-Content "$deltaRegDir\PhoenixPE_26100_Delta.reg" -Encoding Unicode
+
+      - name: 7. 打包下载增量文件与增删改详细报告
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhoenixPE-26100-Delta-Package
+          path: D:\PE_Work\PhoenixPE_26100_Delta_Package\**\*
+          retention-days: 5
