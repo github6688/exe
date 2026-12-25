@@ -178,7 +178,7 @@ jobs:
 
           dism /Unmount-Wim /MountDir:"$baseDir\Mount" /Discard
 
-      - name: 5. 运行 PEBakery 构建 (带实时进度轮询监控)
+      - name: 5. 运行 PEBakery 构建 (自生成标准配置并自动提取)
         shell: pwsh
         run: |
           $rootDir  = (Resolve-Path "PhoenixPE").Path
@@ -186,47 +186,60 @@ jobs:
           $projFile = "$projDir\script.project"
           $peBakery = "$rootDir\Binary\PEBakery.exe"
 
-          # 1. 写入 26100 源镜像路径并生成 PEBakery.ini
-          (Get-Content $projFile) -replace '^SourceDir=.*', "SourceDir=$($env:PE_SOURCE)" | Set-Content $projFile
-          @(
-            "[General]",
-            "EngineVersion=1.0.0",
-            "BaseDir=$rootDir",
-            "DefaultProject=PhoenixPE",
-            "AutoCompact=False",
-            "",
-            "[Project]",
-            "SourceDir=$($env:PE_SOURCE)"
-          ) | Set-Content "$rootDir\PEBakery.ini" -Encoding UTF8
-
-          # 2. 取消第三方 Apps 与 Finalize 打包（保留 Target 目录供第 6 步对比）
+          # 1. 取消第三方 Apps 与 Finalize 打包（保留 Target 目录供第 6 步对比）
           foreach ($dir in @("Apps", "Finalize")) {
             Get-ChildItem -Path "$projDir\$dir" -Filter "*.script" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
               (Get-Content $_.FullName) -replace '^Selected=True', 'Selected=False' | Set-Content $_.FullName
             }
           }
 
-          # 3. 安装 PEBakery 必需的 .NET 6.0 Desktop Runtime
+          # 2. 安装 PEBakery 必需的 .NET 6.0 Desktop Runtime
           choco install dotnet-6.0-desktopruntime -y --no-progress
 
-          # 4. 在交互式会话 (Session 1) 中启动 PEBakery 并传入 --build --close
+          # 3. 先试启动一次 PEBakery 让其在 Binary 目录下自动生成原生标准的 PEBakery.ini 与数据库
+          $initBat = "$rootDir\init_pebakery.bat"
+          @(
+            "@echo off",
+            "`"$peBakery`" --baseDir `"$rootDir`""
+          ) | Set-Content $initBat -Encoding ASCII
+
+          schtasks /Create /TN "PEBakeryInit" /TR "`"$initBat`"" /SC ONCE /ST 23:59 /RU "runneradmin" /IT /F | Out-Null
+          schtasks /Run /TN "PEBakeryInit" | Out-Null
+          Start-Sleep -Seconds 8
+          Get-Process -Name "PEBakery" -ErrorAction SilentlyContinue | Stop-Process -Force
+          schtasks /Delete /TN "PEBakeryInit" /F -ErrorAction SilentlyContinue | Out-Null
+
+          # 4. 查找原生生成的 PEBakery.ini 并精准填入 26100 源路径
+          $iniFiles = Get-ChildItem -Path $rootDir -Filter "PEBakery.ini" -Recurse
+          foreach ($ini in $iniFiles) {
+            Write-Host "Found native PEBakery.ini at: $($ini.FullName)"
+            $iniContent = Get-Content $ini.FullName
+            if ($iniContent -match '^SourceDir=') {
+              $iniContent = $iniContent -replace '^SourceDir=.*', "SourceDir=$($env:PE_SOURCE)"
+            } else {
+              $iniContent += "`r`n[Project]`r`nSourceDir=$($env:PE_SOURCE)"
+            }
+            Set-Content $ini.FullName -Value $iniContent -Encoding UTF8
+          }
+          (Get-Content $projFile) -replace '^SourceDir=.*', "SourceDir=$($env:PE_SOURCE)" | Set-Content $projFile
+
+          # 5. 正式启动全自动构建 (--build --close)
           $runBat = "$rootDir\run_build.bat"
           @(
             "@echo off",
-            "cd /d `"$rootDir`"",
             "`"$peBakery`" --baseDir `"$rootDir`" --project `"PhoenixPE`" --build --close"
           ) | Set-Content $runBat -Encoding ASCII
 
           schtasks /Create /TN "PEBakeryBuild" /TR "`"$runBat`"" /SC ONCE /ST 23:59 /RU "runneradmin" /IT /F | Out-Null
           schtasks /Run /TN "PEBakeryBuild" | Out-Null
 
-          # 5. 轮询目标输出目录文件数与进程状态，实时打印提取进度
+          # 6. 轮询提取进度（最多等待 8 分钟，若前 90 秒文件数仍为 0 则提前熔断并输出配置诊断）
           $targetDir = "$rootDir\Workbench\PhoenixPE\Target"
-          $timeout   = 600
+          $timeout   = 480
           $elapsed   = 0
           $completed = $false
 
-          Start-Sleep -Seconds 8
+          Start-Sleep -Seconds 5
           while ($elapsed -lt $timeout) {
             Start-Sleep -Seconds 10
             $elapsed += 10
@@ -239,9 +252,15 @@ jobs:
 
             Write-Host "Waiting for build... ($elapsed s) | PEBakery Running: $($null -ne $proc) | Extracted Files: $fileCount"
 
-            # 当 PEBakery 正常执行完 --close 退出，且 Target 目录下已生成完整离线注册表时判定完成
             if (($null -eq $proc) -and (Test-Path "$targetDir\Windows\System32\Config\SOFTWARE")) {
               $completed = $true
+              break
+            }
+
+            # 如果前 90 秒文件数依然是 0，说明仍有阻断弹窗，提前退出避免浪费时间
+            if ($elapsed -ge 90 -and $fileCount -eq 0) {
+              Write-Host "[诊断] 90秒内未产生提取文件，打印当前 PEBakery.ini 内容："
+              Get-ChildItem -Path $rootDir -Filter "PEBakery.ini" -Recurse | ForEach-Object { Get-Content $_.FullName }
               break
             }
           }
@@ -250,10 +269,7 @@ jobs:
 
           if (-not $completed) {
             Get-Process -Name "PEBakery" -ErrorAction SilentlyContinue | Stop-Process -Force
-            Get-ChildItem "$rootDir\Logs" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
-              Write-Host "Log found: $($_.FullName)"
-            }
-            throw "PEBakery build timed out or did not complete."
+            throw "PEBakery build did not complete."
           }
 
           Write-Host "Build completed successfully! Total extracted files in Target: $fileCount"
