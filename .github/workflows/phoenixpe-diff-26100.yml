@@ -262,3 +262,192 @@ jobs:
           reg unload HKLM\BASE_SYS
 
           dism /Unmount-Wim /MountDir:"$baseDir\Mount" /Discard
+
+      - name: 5. 运行纯源码编译的 PEBakery.Core 无头提取 PhoenixPE 桌面与任务栏
+        shell: pwsh
+        run: |
+          $rootDir  = (Resolve-Path "PhoenixPE").Path
+          $projDir  = "$rootDir\Projects\PhoenixPE"
+          $projFile = "$projDir\script.project"
+
+          # 1. 写入 26100 源镜像路径
+          (Get-Content $projFile) -replace '^SourceDir=.*', "SourceDir=$($env:PE_SOURCE)" | Set-Content $projFile
+
+          # 2. 仅取消第三方软件 (Apps) 与最终打包 (Finalize)，完整保留 PhoenixPE 原生 Shell 桌面与任务栏
+          foreach ($dir in @("Apps", "Finalize")) {
+            Get-ChildItem -Path "$projDir\$dir" -Filter "*.script" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+              (Get-Content $_.FullName) -replace '^Selected=True', 'Selected=False' | Set-Content $_.FullName
+            }
+          }
+
+          # 3. 纯命令行后台运行源码编译的 PEBakeryCLI.exe（零图形窗口，实时输出构建进度，绝不卡死）
+          & "$rootDir\Binary\PEBakeryCLI.exe" "$rootDir" "$($env:PE_SOURCE)"
+      
+      - name: 6. 执行全量对比：提取增删改替换文件、三大注册表差异报告与增量 .reg
+        shell: pwsh
+        run: |
+          $baseDir   = "D:\PE_Work\Baseline"
+          $targetDir = "PhoenixPE\Workbench\PhoenixPE\Target"
+          if (-not (Test-Path $targetDir)) {
+            throw "未找到 PhoenixPE 构建输出目录: $targetDir"
+          }
+
+          $outPkg        = "D:\PE_Work\PhoenixPE_26100_Delta_Package"
+          $deltaFilesDir = "$outPkg\Added_And_Modified_Files"
+          $deltaRegDir   = "$outPkg\Registry_Changes"
+          New-Item -ItemType Directory -Force -Path $deltaFilesDir, $deltaRegDir | Out-Null
+
+          # --- A. 文件增加、替换(修改)、删除对比 ---
+          $baseFiles = Import-Clixml "$baseDir\BaseFiles.xml"
+          $currFiles = @{}
+          $reportLines = New-Object System.Collections.Generic.List[string]
+          $reportLines.Add("================ PhoenixPE 26100 文件变更报告 (增加 / 替换 / 删除) ================")
+
+          Get-ChildItem "$targetDir" -Recurse -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            $rel = $_.FullName.Substring($targetDir.Length)
+            if ($rel -match '\\Windows\\System32\\Config\\(SOFTWARE|DEFAULT|SYSTEM|SAM|SECURITY)(\.LOG.*)?$') { return }
+
+            $hashObj = Get-FileHash $_.FullName -Algorithm MD5 -ErrorAction SilentlyContinue
+            if (-not $hashObj) { return }
+            $hash = $hashObj.Hash
+            $currFiles[$rel] = $hash
+
+            if (-not $baseFiles.ContainsKey($rel)) {
+              $reportLines.Add("[ADDED 增加]    $rel")
+              $dest = Join-Path $deltaFilesDir $rel
+              New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
+              Copy-Item $_.FullName $dest -Force
+            } elseif ($baseFiles[$rel] -ne $hash) {
+              $reportLines.Add("[REPLACED 替换] $rel")
+              $dest = Join-Path $deltaFilesDir $rel
+              New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
+              Copy-Item $_.FullName $dest -Force
+            }
+          }
+
+          foreach ($rel in ($baseFiles.Keys | Sort-Object)) {
+            if (-not $currFiles.ContainsKey($rel)) {
+              $reportLines.Add("[DELETED 删除]  $rel")
+            }
+          }
+          $reportLines | Set-Content "$outPkg\File_Changes_Report.txt" -Encoding UTF8
+
+          # --- B. 三大注册表配置单元 (SOFTWARE / SYSTEM / DEFAULT) 增删改对比 ---
+          reg load HKLM\NEW_SOFT "$targetDir\Windows\System32\Config\SOFTWARE"
+          reg load HKLM\NEW_USER "$targetDir\Windows\System32\Config\DEFAULT"
+          reg load HKLM\NEW_SYS  "$targetDir\Windows\System32\Config\SYSTEM"
+          reg export "HKLM\NEW_SOFT" "$baseDir\Reg\NEW_SOFT.reg" /y
+          reg export "HKLM\NEW_USER" "$baseDir\Reg\NEW_USER.reg" /y
+          reg export "HKLM\NEW_SYS"  "$baseDir\Reg\NEW_SYS.reg" /y
+          reg unload HKLM\NEW_SOFT
+          reg unload HKLM\NEW_USER
+          reg unload HKLM\NEW_SYS
+
+          function Parse-RegStream($path, $oldPrefix, $newPrefix) {
+            $data = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.Dictionary[string, string]]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            $curKey = ""
+            $reader = [System.IO.StreamReader]::new($path, [System.Text.Encoding]::Unicode)
+            $sb = [System.Text.StringBuilder]::new()
+            while (($line = $reader.ReadLine()) -ne $null) {
+              if ($line.EndsWith("\")) {
+                [void]$sb.Append($line.Substring(0, $line.Length - 1))
+                continue
+              }
+              if ($sb.Length -gt 0) {
+                [void]$sb.Append($line)
+                $fullLine = $sb.ToString()
+                $sb.Clear() | Out-Null
+              } else {
+                $fullLine = $line
+              }
+
+              if ($fullLine.StartsWith("[") -and $fullLine.EndsWith("]")) {
+                $rawKey = $fullLine.Substring(1, $fullLine.Length - 2)
+                if ($rawKey.StartsWith($oldPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                  $curKey = $newPrefix + $rawKey.Substring($oldPrefix.Length)
+                } else {
+                  $curKey = $rawKey
+                }
+                if (-not $data.ContainsKey($curKey)) {
+                  $data[$curKey] = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                }
+              } elseif ($curKey -ne "" -and ($fullLine.StartsWith("@=") -or $fullLine.StartsWith('"'))) {
+                $eqIdx = $fullLine.IndexOf('=')
+                if ($eqIdx -gt 0) {
+                  $vName = $fullLine.Substring(0, $eqIdx)
+                  $vData = $fullLine.Substring($eqIdx + 1)
+                  $data[$curKey][$vName] = $vData
+                }
+              }
+            }
+            $reader.Close()
+            return $data
+          }
+
+          $regDiffReport = New-Object System.Collections.Generic.List[string]
+          $deltaRegLines = New-Object System.Collections.Generic.List[string]
+          $deltaRegLines.Add("Windows Registry Editor Version 5.00`r`n")
+
+          $pairs = @(
+            @{ Base="$baseDir\Reg\BASE_SOFT.reg"; New="$baseDir\Reg\NEW_SOFT.reg"; BaseOld="HKEY_LOCAL_MACHINE\BASE_SOFT"; NewOld="HKEY_LOCAL_MACHINE\NEW_SOFT"; TargetRoot="HKEY_LOCAL_MACHINE\SOFTWARE" },
+            @{ Base="$baseDir\Reg\BASE_USER.reg"; New="$baseDir\Reg\NEW_USER.reg"; BaseOld="HKEY_LOCAL_MACHINE\BASE_USER"; NewOld="HKEY_LOCAL_MACHINE\NEW_USER"; TargetRoot="HKEY_CURRENT_USER" },
+            @{ Base="$baseDir\Reg\BASE_SYS.reg";  New="$baseDir\Reg\NEW_SYS.reg";  BaseOld="HKEY_LOCAL_MACHINE\BASE_SYS";  NewOld="HKEY_LOCAL_MACHINE\NEW_SYS";  TargetRoot="HKEY_LOCAL_MACHINE\SYSTEM" }
+          )
+
+          foreach ($p in $pairs) {
+            $bMap = Parse-RegStream $p.Base $p.BaseOld $p.TargetRoot
+            $nMap = Parse-RegStream $p.New  $p.NewOld  $p.TargetRoot
+
+            foreach ($k in ($nMap.Keys | Sort-Object)) {
+              if (-not $bMap.ContainsKey($k)) {
+                $regDiffReport.Add("[REG ADDED KEY 新增项]   $k")
+                $deltaRegLines.Add("[$k]")
+                foreach ($kv in $nMap[$k].GetEnumerator()) {
+                  $regDiffReport.Add("    + $($kv.Key) = $($kv.Value)")
+                  $deltaRegLines.Add("$($kv.Key)=$($kv.Value)")
+                }
+                $deltaRegLines.Add("")
+              } else {
+                $keyHeaderWritten = $false
+                foreach ($kv in $nMap[$k].GetEnumerator()) {
+                  if (-not $bMap[$k].ContainsKey($kv.Key)) {
+                    $regDiffReport.Add("[REG ADDED VAL 新增值]   $k -> $($kv.Key) = $($kv.Value)")
+                    if (-not $keyHeaderWritten) { $deltaRegLines.Add("[$k]"); $keyHeaderWritten = $true }
+                    $deltaRegLines.Add("$($kv.Key)=$($kv.Value)")
+                  } elseif ($bMap[$k][$kv.Key] -ne $kv.Value) {
+                    $oVal = $bMap[$k][$kv.Key]
+                    $regDiffReport.Add("[REG MODIFIED 修改值]    $k -> $($kv.Key)")
+                    $regDiffReport.Add("    - 旧值: $oVal")
+                    $regDiffReport.Add("    + 新值: $($kv.Value)")
+                    if (-not $keyHeaderWritten) { $deltaRegLines.Add("[$k]"); $keyHeaderWritten = $true }
+                    $deltaRegLines.Add("$($kv.Key)=$($kv.Value)")
+                  }
+                }
+                foreach ($kv in $bMap[$k].GetEnumerator()) {
+                  if (-not $nMap[$k].ContainsKey($kv.Key)) {
+                    $regDiffReport.Add("[REG DELETED VAL 删除值] $k -> $($kv.Key)")
+                    if (-not $keyHeaderWritten) { $deltaRegLines.Add("[$k]"); $keyHeaderWritten = $true }
+                    $deltaRegLines.Add("$($kv.Key)=-")
+                  }
+                }
+                if ($keyHeaderWritten) { $deltaRegLines.Add("") }
+              }
+            }
+
+            foreach ($k in ($bMap.Keys | Sort-Object)) {
+              if (-not $nMap.ContainsKey($k)) {
+                $regDiffReport.Add("[REG DELETED KEY 删除项] $k")
+                $deltaRegLines.Add("[-$k]`r`n")
+              }
+            }
+          }
+
+          $regDiffReport | Set-Content "$deltaRegDir\Registry_Diff_Report.txt" -Encoding UTF8
+          $deltaRegLines | Set-Content "$deltaRegDir\PhoenixPE_26100_Delta.reg" -Encoding Unicode
+
+      - name: 7. 打包下载增量文件与增删改详细报告
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhoenixPE-26100-Delta-Package
+          path: D:\PE_Work\PhoenixPE_26100_Delta_Package\**\*
+          retention-days: 5
