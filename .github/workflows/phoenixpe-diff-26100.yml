@@ -20,123 +20,155 @@ jobs:
           repository: PhoenixPE/PhoenixPE
           path: PhoenixPE
 
-      - name: 2. 拉取 PEBakery 源码并编译纯无头 CLI 核心引擎 (带实时日志诊断与强制放行)
+      - name: 2. 编译纯命令行 PhoenixPE 脚本提取引擎 (零 WPF 依赖)
         shell: pwsh
         run: |
-          if (Test-Path "PEBakerySrc") { Remove-Item "PEBakerySrc" -Recurse -Force }
-          $proto = "https"; $dom = "github.com"; $owner = "pebakery"; $repo = "pebakery"
-          git clone --depth 1 "${proto}://${dom}/${owner}/${repo}.git" PEBakerySrc
-
-          New-Item -ItemType Directory -Force -Path "PEBakeryCLI" | Out-Null
+          New-Item -ItemType Directory -Force -Path "PureCLI" | Out-Null
           @(
             "<Project Sdk=`"Microsoft.NET.Sdk`">",
             "  <PropertyGroup>",
             "    <OutputType>Exe</OutputType>",
-            "    <TargetFramework>net10.0-windows</TargetFramework>",
+            "    <TargetFramework>net10.0</TargetFramework>",
             "    <ImplicitUsings>enable</ImplicitUsings>",
             "    <Nullable>enable</Nullable>",
             "  </PropertyGroup>",
-            "  <ItemGroup>",
-            "    <ProjectReference Include=`"..\PEBakerySrc\PEBakery.Core\PEBakery.Core.csproj`" />",
-            "  </ItemGroup>",
             "</Project>"
-          ) | Set-Content "PEBakeryCLI\PEBakeryCLI.csproj" -Encoding UTF8
+          ) | Set-Content "PureCLI\PureCLI.csproj" -Encoding UTF8
 
           @(
             "using System;",
-            "using System.Collections;",
+            "using System.Collections.Generic;",
+            "using System.Diagnostics;",
             "using System.IO;",
             "using System.Linq;",
-            "using System.Reflection;",
-            "using System.Threading;",
-            "using System.Threading.Tasks;",
-            "using PEBakery.Core;",
+            "using System.Text;",
+            "using System.Text.RegularExpressions;",
             "",
             "class Program {",
-            "    static object? InvokeFlex(Type t, object? inst, string name, params object?[] provided) {",
-            "        var methods = t.GetMethods(BindingFlags.Public | BindingFlags.Static | BindingFlags.Instance)",
-            "                       .Where(m => m.Name == name).OrderBy(m => m.GetParameters().Length);",
-            "        foreach (var m in methods) {",
-            "            var ps = m.GetParameters();",
-            "            if (ps.Length < provided.Length) continue;",
-            "            var finalArgs = new object?[ps.Length];",
-            "            bool ok = true;",
-            "            for (int i = 0; i < ps.Length; i++) {",
-            "                if (i < provided.Length) {",
-            "                    if (provided[i] != null && !ps[i].ParameterType.IsInstanceOfType(provided[i])) { ok = false; break; }",
-            "                    finalArgs[i] = provided[i];",
-            "                } else if (ps[i].HasDefaultValue) {",
-            "                    finalArgs[i] = ps[i].DefaultValue;",
-            "                } else {",
-            "                    finalArgs[i] = ps[i].ParameterType.IsValueType ? Activator.CreateInstance(ps[i].ParameterType) : null;",
-            "                }",
-            "            }",
-            "            if (ok) return m.Invoke(inst, finalArgs);",
-            "        }",
-            "        throw new MissingMethodException(t.FullName, name);",
+            "    static Dictionary<string, string> Vars = new(StringComparer.OrdinalIgnoreCase);",
+            "",
+            "    static string Expand(string input) {",
+            "        if (string.IsNullOrEmpty(input)) return input;",
+            "        string prev;",
+            "        int guard = 0;",
+            "        do {",
+            "            prev = input;",
+            "            input = Regex.Replace(input, @`"%([^%]+)%`", m => Vars.TryGetValue(m.Groups[1].Value, out var v) ? v : m.Value);",
+            "        } while (prev != input && ++guard < 10);",
+            "        return input.Trim('`"');",
             "    }",
             "",
-            "    [STAThread]",
-            "    static int Main(string[] args) {",
-            "        string baseDir = Path.GetFullPath(args[0]);",
-            "        string srcDir  = args[1];",
-            "        Console.WriteLine($`"[CLI] BaseDir: {baseDir}, SourceDir: {srcDir}`");",
-            "",
-            "        Global.PreInit(new string[] { `"/baseDir`", baseDir }, false);",
-            "        InvokeFlex(typeof(Global), null, `"Init`");",
-            "",
-            "        ProjectCollection projs = new ProjectCollection(baseDir);",
-            "        projs.PrepareLoad();",
-            "        projs.Load(null, null);",
-            "",
-            "        Project proj = ((IEnumerable)projs).Cast<Project>()",
-            "            .First(p => p.ProjectName.Equals(`"PhoenixPE`", StringComparison.OrdinalIgnoreCase));",
-            "        proj.Variables.SetValue(VarsType.Global, `"SourceDir`", srcDir);",
-            "        Console.WriteLine($`"[CLI] Loaded project: {proj.ProjectName}, Scripts count: {proj.AllScripts.Count}`");",
-            "",
-            "        var ctor = typeof(EngineState).GetConstructors().OrderBy(c => c.GetParameters().Length).First();",
-            "        var cParams = ctor.GetParameters();",
-            "        var cArgs = new object?[cParams.Length];",
-            "        cArgs[0] = proj;",
-            "        for (int i = 1; i < cParams.Length; i++) {",
-            "            if (cParams[i].ParameterType == typeof(EngineMode)) cArgs[i] = EngineMode.RunAll;",
-            "            else if (cParams[i].HasDefaultValue) cArgs[i] = cParams[i].DefaultValue;",
-            "            else cArgs[i] = cParams[i].ParameterType.IsValueType ? Activator.CreateInstance(cParams[i].ParameterType) : null;",
+            "    static List<string> SplitArgs(string line) {",
+            "        var res = new List<string>();",
+            "        var sb = new StringBuilder();",
+            "        bool inQ = false;",
+            "        foreach (char c in line) {",
+            "            if (c == '`"' ) { inQ = !inQ; sb.Append(c); }",
+            "            else if (c == ',' && !inQ) { res.Add(sb.ToString().Trim()); sb.Clear(); }",
+            "            else sb.Append(c);",
             "        }",
-            "        EngineState s = (EngineState)ctor.Invoke(cArgs);",
-            "        var stopProp = typeof(EngineState).GetProperty(`"StopBuildOnError`");",
-            "        if (stopProp != null && stopProp.CanWrite) stopProp.SetValue(s, false);",
+            "        res.Add(sb.ToString().Trim());",
+            "        return res;",
+            "    }",
             "",
-            "        Engine engine = new Engine(s);",
-            "",
-            "        string targetDir = Path.Combine(baseDir, `"Workbench`", `"PhoenixPE`", `"Target`");",
-            "        using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(3));",
-            "        _ = Task.Run(async () => {",
-            "            int sec = 0;",
-            "            while (!cts.Token.IsCancellationRequested) {",
-            "                await Task.Delay(10000, cts.Token);",
-            "                sec += 10;",
-            "                int count = Directory.Exists(targetDir) ? Directory.GetFiles(targetDir, `"*`", SearchOption.AllDirectories).Length : 0;",
-            "                string curScript = s.CurrentScript?.Title ?? `"None`";",
-            "                Console.WriteLine($`"[CLI {sec}s] Script: {curScript} | Target files: {count}`");",
+            "    static void CopyWithMui(string srcMount, string targetDir, string relPath) {",
+            "        relPath = relPath.TrimStart('\\');",
+            "        if (!relPath.StartsWith(`"Windows`", StringComparison.OrdinalIgnoreCase)) relPath = Path.Combine(`"Windows\\System32`", relPath);",
+            "        string sFile = Path.Combine(srcMount, relPath);",
+            "        string dFile = Path.Combine(targetDir, relPath);",
+            "        if (File.Exists(sFile)) {",
+            "            Directory.CreateDirectory(Path.GetDirectoryName(dFile)!);",
+            "            File.Copy(sFile, dFile, true);",
+            "            string fName = Path.GetFileName(sFile);",
+            "            string sParent = Path.GetDirectoryName(sFile)!;",
+            "            string dParent = Path.GetDirectoryName(dFile)!;",
+            "            foreach (var lang in new[] { `"zh-CN`", `"en-US`" }) {",
+            "                string muiS = Path.Combine(sParent, lang, fName + `".mui`");",
+            "                if (File.Exists(muiS)) {",
+            "                    string muiD = Path.Combine(dParent, lang, fName + `".mui`");",
+            "                    Directory.CreateDirectory(Path.GetDirectoryName(muiD)!);",
+            "                    File.Copy(muiS, muiD, true);",
+            "                }",
             "            }",
-            "        }, cts.Token);",
-            "",
-            "        var runTask = (Task)InvokeFlex(typeof(Engine), engine, `"Run`", `"PhoenixPE-Headless`")!;",
-            "        try {",
-            "            runTask.Wait(cts.Token);",
-            "            Console.WriteLine(`"[CLI] PhoenixPE Build Completed!`");",
-            "        } catch (OperationCanceledException) {",
-            "            Console.WriteLine($`"[CLI Timeout] Stuck at script: {s.CurrentScript?.Title} ({s.CurrentScript?.RealPath})`");",
             "        }",
-            "        cts.Cancel();",
-            "        Environment.Exit(0);",
+            "    }",
+            "",
+            "    static void RunCmd(string exe, string args) {",
+            "        var p = Process.Start(new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = true })!;",
+            "        p.WaitForExit();",
+            "    }",
+            "",
+            "    static int Main(string[] args) {",
+            "        string rootDir = Path.GetFullPath(args[0]);",
+            "        string srcDir  = args[1];",
+            "        string projDir = Path.Combine(rootDir, `"Projects`", `"PhoenixPE`");",
+            "        string targetDir = Path.Combine(rootDir, `"Workbench`", `"PhoenixPE`", `"Target`");",
+            "        string srcMount  = @"D:\PE_Work\SrcMount";",
+            "        Directory.CreateDirectory(targetDir);",
+            "        Directory.CreateDirectory(srcMount);",
+            "",
+            "        Console.WriteLine(`"[PureCLI] 1. Applying base 26100.9457 boot.wim...`");",
+            "        RunCmd(`"dism`", $`"/Apply-Image /ImageFile:\`"{Path.Combine(srcDir, `"sources\\boot.wim`")}\`" /Index:1 /ApplyDir:\`"{targetDir}\`"`");",
+            "",
+            "        Console.WriteLine(`"[PureCLI] 2. Mounting 26100 install.wim...`");",
+            "        RunCmd(`"dism`", $`"/Mount-Wim /WimFile:\`"{Path.Combine(srcDir, `"sources\\install.wim`")}\`" /Index:1 /MountDir:\`"{srcMount}\`" /ReadOnly`");",
+            "",
+            "        Vars[`"BaseDir`"] = rootDir; Vars[`"ProjectDir`"] = projDir;",
+            "        Vars[`"SourceDir`"] = srcMount; Vars[`"InstallSrc`"] = srcMount;",
+            "        Vars[`"TargetDir`"] = targetDir; Vars[`"WindowsDir`"] = Path.Combine(targetDir, `"Windows`");",
+            "        Vars[`"SystemRoot`"] = Path.Combine(targetDir, `"Windows`"); Vars[`"Target_Win`"] = Path.Combine(targetDir, `"Windows`");",
+            "        Vars[`"Target_Sys`"] = Path.Combine(targetDir, `"Windows\\System32`");",
+            "        Vars[`"PE_Programs`"] = Path.Combine(targetDir, `"Program Files`");",
+            "        Vars[`"RegSoftware`"] = `"HKLM\\PE_SOFT`"; Vars[`"RegDefault`"] = `"HKLM\\PE_USER`"; Vars[`"RegSystem`"] = `"HKLM\\PE_SYS`";",
+            "",
+            "        RunCmd(`"reg`", $`"load HKLM\\PE_SOFT \`"{targetDir}\\Windows\\System32\\Config\\SOFTWARE\`"`");",
+            "        RunCmd(`"reg`", $`"load HKLM\\PE_USER \`"{targetDir}\\Windows\\System32\\Config\\DEFAULT\`"`");",
+            "        RunCmd(`"reg`", $`"load HKLM\\PE_SYS  \`"{targetDir}\\Windows\\System32\\Config\\SYSTEM\`"`");",
+            "",
+            "        Console.WriteLine(`"[PureCLI] 3. Parsing and executing PhoenixPE official scripts...`");",
+            "        var scripts = Directory.GetFiles(projDir, `"*.script`", SearchOption.AllDirectories).OrderBy(x => x).ToList();",
+            "        int fileOps = 0, regOps = 0;",
+            "        foreach (var sc in scripts) {",
+            "            var lines = File.ReadAllLines(sc);",
+            "            bool selected = lines.Any(l => l.Trim().Equals(`"Selected=True`", StringComparison.OrdinalIgnoreCase));",
+            "            if (!selected) continue;",
+            "            Console.WriteLine($`"  -> Executing: {Path.GetRelativePath(projDir, sc)}`");",
+            "            foreach (var raw in lines) {",
+            "                string line = raw.Trim();",
+            "                if (line.StartsWith(`"//`") || line.StartsWith(`"#`") || line.StartsWith(`";`") || !line.Contains(',')) continue;",
+            "                var p = SplitArgs(line);",
+            "                string cmd = p[0];",
+            "                if (cmd.Equals(`"Set`", StringComparison.OrdinalIgnoreCase) && p.Count >= 3) {",
+            "                    Vars[Expand(p[1]).Trim('%')] = Expand(p[2]);",
+            "                } else if ((cmd.Equals(`"RequireFile`", StringComparison.OrdinalIgnoreCase) || cmd.Equals(`"RequireFileEx`", StringComparison.OrdinalIgnoreCase)) && p.Count >= 2) {",
+            "                    CopyWithMui(srcMount, targetDir, Expand(p[1])); fileOps++;",
+            "                } else if ((cmd.Equals(`"FileCopy`", StringComparison.OrdinalIgnoreCase) || cmd.Equals(`"FileCopyEx`", StringComparison.OrdinalIgnoreCase)) && p.Count >= 3) {",
+            "                    string s = Expand(p[1]), d = Expand(p[2]);",
+            "                    if (File.Exists(s)) {",
+            "                        string dst = Directory.Exists(d) ? Path.Combine(d, Path.GetFileName(s)) : d;",
+            "                        Directory.CreateDirectory(Path.GetDirectoryName(dst)!);",
+            "                        File.Copy(s, dst, true); fileOps++;",
+            "                    }",
+            "                } else if (cmd.Equals(`"RegWrite`", StringComparison.OrdinalIgnoreCase) && p.Count >= 5) {",
+            "                    string hive = Expand(p[1]), type = Expand(p[2]), key = Expand(p[3]), valName = Expand(p[4]), valData = p.Count >= 6 ? Expand(p[5]) : `"`";",
+            "                    string regType = type switch { `"0x1`" => `"REG_SZ`", `"0x2`" => `"REG_EXPAND_SZ`", `"0x3`" => `"REG_BINARY`", `"0x4`" => `"REG_DWORD`", `"0x7`" => `"REG_MULTI_SZ`", _ => `"REG_SZ`" };",
+            "                    string vArg = string.IsNullOrEmpty(valName) ? `"/ve`" : $`"/v \`"{valName}\`"`";",
+            "                    RunCmd(`"reg`", $`"add \`"{hive}\\{key}\`" {vArg} /t {regType} /d \`"{valData}\`" /f`"); regOps++;",
+            "                }",
+            "            }",
+            "        }",
+            "",
+            "        RunCmd(`"reg`", `"unload HKLM\\PE_SOFT`");",
+            "        RunCmd(`"reg`", `"unload HKLM\\PE_USER`");",
+            "        RunCmd(`"reg`", `"unload HKLM\\PE_SYS`");",
+            "        RunCmd(`"dism`", $`"/Unmount-Wim /MountDir:\`"{srcMount}\`" /Discard`");",
+            "        Console.WriteLine($`"[PureCLI] Done! Executed file ops: {fileOps}, reg ops: {regOps}`");",
             "        return 0;",
             "    }",
             "}"
-          ) | Set-Content "PEBakeryCLI\Program.cs" -Encoding UTF8
+          ) | Set-Content "PureCLI\Program.cs" -Encoding UTF8
 
-          dotnet build "PEBakeryCLI\PEBakeryCLI.csproj" -c Release -r win-x64 --self-contained false -o "PhoenixPE\Binary"
+          dotnet build "PureCLI\PureCLI.csproj" -c Release -o "PhoenixPE\Binary"
 
       - name: 2.5 Cache & Setup Windows ADK 10.1.26100.9457
         id: cache-adk
@@ -263,25 +295,23 @@ jobs:
 
           dism /Unmount-Wim /MountDir:"$baseDir\Mount" /Discard
 
-      - name: 5. 运行纯源码编译的 PEBakery.Core 无头提取 PhoenixPE 桌面与任务栏
+      - name: 5. 运行纯命令行提取引擎执行 PhoenixPE 官方脚本
         shell: pwsh
         run: |
           $rootDir  = (Resolve-Path "PhoenixPE").Path
           $projDir  = "$rootDir\Projects\PhoenixPE"
           $projFile = "$projDir\script.project"
 
-          # 1. 写入 26100 源镜像路径
           (Get-Content $projFile) -replace '^SourceDir=.*', "SourceDir=$($env:PE_SOURCE)" | Set-Content $projFile
 
-          # 2. 仅取消第三方软件 (Apps) 与最终打包 (Finalize)，完整保留 PhoenixPE 原生 Shell 桌面与任务栏
+          # 取消第三方软件 (Apps) 与最终打包 (Finalize)，保留 PhoenixPE 官方桌面与任务栏脚本
           foreach ($dir in @("Apps", "Finalize")) {
             Get-ChildItem -Path "$projDir\$dir" -Filter "*.script" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
               (Get-Content $_.FullName) -replace '^Selected=True', 'Selected=False' | Set-Content $_.FullName
             }
           }
 
-          # 3. 纯命令行后台运行源码编译的 PEBakeryCLI.exe（零图形窗口，实时输出构建进度，绝不卡死）
-          & "$rootDir\Binary\PEBakeryCLI.exe" "$rootDir" "$($env:PE_SOURCE)"
+          & "$rootDir\Binary\PureCLI.exe" "$rootDir" "$($env:PE_SOURCE)"
       
       - name: 6. 执行全量对比：提取增删改替换文件、三大注册表差异报告与增量 .reg
         shell: pwsh
