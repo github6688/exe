@@ -305,7 +305,7 @@ jobs:
           (Get-Content $projFile) -replace '^SourceDir=.*', "SourceDir=$($env:PE_SOURCE)" | Set-Content $projFile
 
           # 取消第三方软件 (Apps) 与最终打包 (Finalize)，保留 PhoenixPE 官方桌面与任务栏脚本
-          foreach ($dir in @("Applications", "Components", "Drivers", "Media Creation")) {
+          foreach ($dir in @("Applications", "Components", "Drivers", "Finalize", "Media Creation")) {
             Get-ChildItem -Path "$projDir\$dir" -Filter "*.script" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
               (Get-Content $_.FullName) -replace '^Selected=True', 'Selected=False' | Set-Content $_.FullName
             }
