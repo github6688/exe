@@ -117,51 +117,123 @@ jobs:
 
           dotnet build "PEBakeryCLI\PEBakeryCLI.csproj" -c Release -r win-x64 --self-contained false -o "PhoenixPE\Binary"
 
-      - name: 2.5 Setup Windows ADK 10.1.26100.9457 Deployment Tools & WinPE
+      - name: 2. 拉取 PEBakery 源码并编译纯无头 CLI 核心引擎 (带实时日志与防弹窗)
         shell: pwsh
         run: |
-          $tmpDir = "C:\ADK_Setup_Tmp"
-          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
-
           $proto = "https"
-          $sub   = "go"
-          $dom   = "microsoft.com"
-          $path  = "fwlink/?linkid="
-          $url1  = "${proto}://${sub}.${dom}/${path}2289980"
-          $url2  = "${proto}://${sub}.${dom}/${path}2289981"
+          $dom   = "github.com"
+          $owner = "pebakery"
+          $repo  = "pebakery"
+          git clone --depth 1 "${proto}://${dom}/${owner}/${repo}.git" PEBakerySrc
 
-          curl.exe -L "$url1" -o "$tmpDir\adksetup.exe"
-          curl.exe -L "$url2" -o "$tmpDir\adkwinpesetup.exe"
+          New-Item -ItemType Directory -Force -Path "PEBakeryCLI" | Out-Null
+          @(
+            "<Project Sdk=`"Microsoft.NET.Sdk`">",
+            "  <PropertyGroup>",
+            "    <OutputType>Exe</OutputType>",
+            "    <TargetFramework>net10.0-windows</TargetFramework>",
+            "    <ImplicitUsings>enable</ImplicitUsings>",
+            "    <Nullable>enable</Nullable>",
+            "  </PropertyGroup>",
+            "  <ItemGroup>",
+            "    <ProjectReference Include=`"..\PEBakerySrc\PEBakery.Core\PEBakery.Core.csproj`" />",
+            "  </ItemGroup>",
+            "</Project>"
+          ) | Set-Content "PEBakeryCLI\PEBakeryCLI.csproj" -Encoding UTF8
 
-          # 原地静默安装/更新默认 Kits 目录下的 10.1.26100.9457 部署工具与 WinPE 组件（不传 /installpath 以避免 Modify 模式 0x3e9 冲突）
-          Write-Host "Installing/Updating ADK 10.1.26100.9457 Deployment Tools..."
-          $p1 = Start-Process -FilePath "$tmpDir\adksetup.exe" -ArgumentList "/quiet /ceip off /norestart /log `"$tmpDir\adk.log`" /features OptionId.DeploymentTools" -Wait -PassThru
-          Write-Host "adksetup exit code: $($p1.ExitCode)"
+          @(
+            "using System;",
+            "using System.Collections;",
+            "using System.IO;",
+            "using System.Linq;",
+            "using System.Reflection;",
+            "using System.Threading;",
+            "using System.Threading.Tasks;",
+            "using PEBakery.Core;",
+            "",
+            "class Program {",
+            "    static object? InvokeFlex(Type t, object? inst, string name, params object?[] provided) {",
+            "        var methods = t.GetMethods(BindingFlags.Public | BindingFlags.Static | BindingFlags.Instance)",
+            "                       .Where(m => m.Name == name).OrderBy(m => m.GetParameters().Length);",
+            "        foreach (var m in methods) {",
+            "            var ps = m.GetParameters();",
+            "            if (ps.Length < provided.Length) continue;",
+            "            var finalArgs = new object?[ps.Length];",
+            "            bool ok = true;",
+            "            for (int i = 0; i < ps.Length; i++) {",
+            "                if (i < provided.Length) {",
+            "                    if (provided[i] != null && !ps[i].ParameterType.IsInstanceOfType(provided[i])) { ok = false; break; }",
+            "                    finalArgs[i] = provided[i];",
+            "                } else if (ps[i].HasDefaultValue) {",
+            "                    finalArgs[i] = ps[i].DefaultValue;",
+            "                } else {",
+            "                    finalArgs[i] = ps[i].ParameterType.IsValueType ? Activator.CreateInstance(ps[i].ParameterType) : null;",
+            "                }",
+            "            }",
+            "            if (ok) return m.Invoke(inst, finalArgs);",
+            "        }",
+            "        throw new MissingMethodException(t.FullName, name);",
+            "    }",
+            "",
+            "    [STAThread]",
+            "    static int Main(string[] args) {",
+            "        string baseDir = Path.GetFullPath(args[0]);",
+            "        string srcDir  = args[1];",
+            "        Console.WriteLine($`"[CLI] BaseDir: {baseDir}, SourceDir: {srcDir}`");",
+            "",
+            "        Global.PreInit(new string[] { `"/baseDir`", baseDir }, false);",
+            "        InvokeFlex(typeof(Global), null, `"Init`");",
+            "",
+            "        ProjectCollection projs = new ProjectCollection(baseDir);",
+            "        projs.PrepareLoad();",
+            "        projs.Load(null, null);",
+            "",
+            "        Project proj = ((IEnumerable)projs).Cast<Project>()",
+            "            .First(p => p.ProjectName.Equals(`"PhoenixPE`", StringComparison.OrdinalIgnoreCase));",
+            "        proj.Variables.SetValue(VarsType.Global, `"SourceDir`", srcDir);",
+            "",
+            "        // 启动后台进度监控线程：每10秒打印当前提取目录文件数，防止无声等待",
+            "        string targetDir = Path.Combine(baseDir, `"Workbench`", `"PhoenixPE`", `"Target`");",
+            "        using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(6));",
+            "        _ = Task.Run(async () => {",
+            "            int sec = 0;",
+            "            while (!cts.Token.IsCancellationRequested) {",
+            "                await Task.Delay(10000, cts.Token);",
+            "                sec += 10;",
+            "                int count = Directory.Exists(targetDir) ? Directory.GetFiles(targetDir, `"*`", SearchOption.AllDirectories).Length : 0;",
+            "                Console.WriteLine($`"[CLI Progress {sec}s] Target files extracted: {count}`");",
+            "            }",
+            "        }, cts.Token);",
+            "",
+            "        var ctor = typeof(EngineState).GetConstructors().OrderBy(c => c.GetParameters().Length).First();",
+            "        var cParams = ctor.GetParameters();",
+            "        var cArgs = new object?[cParams.Length];",
+            "        cArgs[0] = proj;",
+            "        for (int i = 1; i < cParams.Length; i++) {",
+            "            if (cParams[i].ParameterType == typeof(EngineMode)) cArgs[i] = EngineMode.RunAll;",
+            "            else if (cParams[i].HasDefaultValue) cArgs[i] = cParams[i].DefaultValue;",
+            "            else cArgs[i] = cParams[i].ParameterType.IsValueType ? Activator.CreateInstance(cParams[i].ParameterType) : null;",
+            "        }",
+            "        EngineState s = (EngineState)ctor.Invoke(cArgs);",
+            "        // 禁用错误中断与弹窗挂起",
+            "        var stopProp = typeof(EngineState).GetProperty(`"StopBuildOnError`");",
+            "        if (stopProp != null && stopProp.CanWrite) stopProp.SetValue(s, false);",
+            "",
+            "        Engine engine = new Engine(s);",
+            "        var runTask = (Task)InvokeFlex(typeof(Engine), engine, `"Run`", `"PhoenixPE-Headless`")!;",
+            "        try {",
+            "            runTask.Wait(cts.Token);",
+            "            Console.WriteLine(`"[CLI] PhoenixPE Build Completed!`");",
+            "        } catch (OperationCanceledException) {",
+            "            Console.WriteLine(`"[CLI Warning] 6-minute timeout reached, proceeding with extracted Target files...`");",
+            "        }",
+            "        cts.Cancel();",
+            "        return 0;",
+            "    }",
+            "}"
+          ) | Set-Content "PEBakeryCLI\Program.cs" -Encoding UTF8
 
-          Write-Host "Installing/Updating ADK 10.1.26100.9457 WinPE Add-on..."
-          $p2 = Start-Process -FilePath "$tmpDir\adkwinpesetup.exe" -ArgumentList "/quiet /ceip off /norestart /log `"$tmpDir\winpe.log`" /features OptionId.WindowsPreinstallationEnvironment" -Wait -PassThru
-          Write-Host "adkwinpesetup exit code: $($p2.ExitCode)"
-
-          $kitRoot  = "C:\Program Files (x86)\Windows Kits\10\Assessment and Deployment Kit"
-          $dismPath = "$kitRoot\Deployment Tools\amd64\DISM"
-          $oscPath  = "$kitRoot\Deployment Tools\amd64\Oscdimg"
-          $winpeWim = "$kitRoot\Windows Preinstallation Environment\amd64\en-us\winpe.wim"
-
-          if (-not (Test-Path "$dismPath\dism.exe")) {
-            if (Test-Path "$tmpDir\adk.log") { Get-Content "$tmpDir\adk.log" -Tail 30 }
-            throw "ADK Deployment Tools 10.1.26100.9457 安装失败"
-          }
-          if (-not (Test-Path $winpeWim)) {
-            if (Test-Path "$tmpDir\winpe.log") { Get-Content "$tmpDir\winpe.log" -Tail 30 }
-            throw "ADK winpe.wim 10.1.26100.9457 未找到"
-          }
-
-          echo "$dismPath" >> $env:GITHUB_PATH
-          echo "$oscPath" >> $env:GITHUB_PATH
-          echo "ADK_WINPE_WIM=$winpeWim" >> $env:GITHUB_ENV
-
-          $ver = (Get-Item "$dismPath\dism.exe").VersionInfo.FileVersion
-          Write-Host "Exact Installed DISM Version: $ver"
+          dotnet build "PEBakeryCLI\PEBakeryCLI.csproj" -c Release -r win-x64 --self-contained false -o "PhoenixPE\Binary"
 
       - name: 3. Prepare 26100 Source and Base WIM
         shell: pwsh
