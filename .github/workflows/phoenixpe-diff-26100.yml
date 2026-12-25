@@ -29,13 +29,13 @@ jobs:
           $repo  = "pebakery"
           git clone --depth 1 "${proto}://${dom}/${owner}/${repo}.git" PEBakerySrc
 
-          # 创建一个纯无头控制台项目直接调用 PEBakery.Core 核心构建引擎
+          # 创建一个纯无头控制台项目直接调用 PEBakery.Core 核心构建引擎 (原生 net10.0-windows)
           New-Item -ItemType Directory -Force -Path "PEBakeryCLI" | Out-Null
           @(
             "<Project Sdk=`"Microsoft.NET.Sdk`">",
             "  <PropertyGroup>",
             "    <OutputType>Exe</OutputType>",
-            "    <TargetFramework>net8.0-windows</TargetFramework>",
+            "    <TargetFramework>net10.0-windows</TargetFramework>",
             "    <ImplicitUsings>enable</ImplicitUsings>",
             "    <Nullable>enable</Nullable>",
             "  </PropertyGroup>",
@@ -76,9 +76,7 @@ jobs:
             "}"
           ) | Set-Content "PEBakeryCLI\Program.cs" -Encoding UTF8
 
-          # 统一目标框架为 net8.0-windows 并指定 win-x64 运行时编译输出至 PhoenixPE\Binary
-          $coreProj = "PEBakerySrc\PEBakery.Core\PEBakery.Core.csproj"
-          (Get-Content $coreProj) -replace '<TargetFramework>net\d+\.0-windows</TargetFramework>', '<TargetFramework>net8.0-windows</TargetFramework>' | Set-Content $coreProj
+          # 直接使用云端预装的 .NET 10 SDK 原生编译 win-x64 无头引擎
           dotnet build "PEBakeryCLI\PEBakeryCLI.csproj" -c Release -r win-x64 --self-contained false -o "PhoenixPE\Binary"
 
       - name: 2.5 Setup Windows ADK 10.1.26100.9457 Deployment Tools & WinPE
