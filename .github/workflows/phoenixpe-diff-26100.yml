@@ -44,7 +44,6 @@ jobs:
             "</Project>"
           ) | Set-Content "PEBakeryCLI\PEBakeryCLI.csproj" -Encoding UTF8
 
-          # 使用反射自动匹配 PEBakery.Core 最新签名并执行无头构建（100% 零签名冲突）
           @(
             "using System;",
             "using System.Collections;",
@@ -84,12 +83,12 @@ jobs:
             "        string srcDir  = args[1];",
             "        Console.WriteLine($`"[CLI] BaseDir: {baseDir}, SourceDir: {srcDir}`");",
             "",
-            "        InvokeFlex(typeof(Global), null, `"PreInit`", new object[] { new string[] { `"/baseDir`", baseDir } }, false);",
+            "        Global.PreInit(new string[] { `"/baseDir`", baseDir }, false);",
             "        InvokeFlex(typeof(Global), null, `"Init`");",
             "",
             "        ProjectCollection projs = new ProjectCollection(baseDir);",
             "        projs.PrepareLoad();",
-            "        InvokeFlex(typeof(ProjectCollection), projs, `"Load`", null, null);",
+            "        projs.Load(null, null);",
             "",
             "        Project proj = ((IEnumerable)projs).Cast<Project>()",
             "            .First(p => p.ProjectName.Equals(`"PhoenixPE`", StringComparison.OrdinalIgnoreCase));",
