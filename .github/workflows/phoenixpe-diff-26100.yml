@@ -178,19 +178,16 @@ jobs:
 
           dism /Unmount-Wim /MountDir:"$baseDir\Mount" /Discard
 
-      - name: 5. 运行原版 PEBakery.exe 自动提取原生桌面与任务栏
+      - name: 5. 在交互式桌面会话 (Session 1) 中运行 PEBakery 构建
         shell: pwsh
         run: |
           $rootDir  = (Resolve-Path "PhoenixPE").Path
           $projDir  = "$rootDir\Projects\PhoenixPE"
           $projFile = "$projDir\script.project"
+          $peBakery = "$rootDir\Binary\PEBakery.exe"
 
-          # 1. 将 26100 源镜像路径写入 script.project
-          $content = Get-Content $projFile
-          $content = $content -replace '^SourceDir=.*', "SourceDir=$($env:PE_SOURCE)"
-          Set-Content $projFile -Value $content
-
-          # 2. 预生成 PEBakery.ini 配置源目录
+          # 1. 写入 26100 源镜像路径并生成 PEBakery.ini
+          (Get-Content $projFile) -replace '^SourceDir=.*', "SourceDir=$($env:PE_SOURCE)" | Set-Content $projFile
           @(
             "[General]",
             "EngineVersion=1.0.0",
@@ -202,32 +199,47 @@ jobs:
             "SourceDir=$($env:PE_SOURCE)"
           ) | Set-Content "$rootDir\PEBakery.ini" -Encoding UTF8
 
-          # 3. 仅取消第三方软件 (Apps) 与最终打包 (Finalize)，完整保留 PhoenixPE 原生 Shell 默认设置
+          # 2. 取消第三方 Apps 与 Finalize 打包
           foreach ($dir in @("Apps", "Finalize")) {
             Get-ChildItem -Path "$projDir\$dir" -Filter "*.script" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
               (Get-Content $_.FullName) -replace '^Selected=True', 'Selected=False' | Set-Content $_.FullName
             }
           }
 
-          # 4. 安装 .NET 6.0 Desktop Runtime (匹配 PEBakery Official Release 要求)
+          # 3. 同时安装 .NET 6.0 和 .NET 8.0 Desktop Runtime
           choco install dotnet-6.0-desktopruntime -y --no-progress
+          choco install dotnet-8.0-desktopruntime -y --no-progress
 
-          # 5. 使用 PEBakery 官方手册规定的双短横线参数 (--baseDir / --build / --project / --close)
-          $peBakery = "$rootDir\Binary\PEBakery.exe"
-          Write-Host "Running PEBakery CLI with --baseDir `"$rootDir`" --build --project `"PhoenixPE`" --close"
-          $proc = Start-Process -FilePath $peBakery -ArgumentList "--baseDir `"$rootDir`" --build --project `"PhoenixPE`" --close" -WorkingDirectory $rootDir -PassThru
+          # 4. 编写启动批处理，通过计划任务 (/IT) 投射到 Session 1 交互式桌面运行，绕开 Session 0 GUI 死锁
+          $runBat = "$rootDir\run_build.bat"
+          @(
+            "@echo off",
+            "cd /d `"$rootDir`"",
+            "`"$peBakery`" --baseDir `"$rootDir`" --project `"PhoenixPE`" --build --close > `"$rootDir\cli_out.txt`" 2>&1"
+          ) | Set-Content $runBat -Encoding ASCII
 
-          if (-not $proc.WaitForExit(360000)) {
+          schtasks /Create /TN "PEBakeryInteractive" /TR "`"$runBat`"" /SC ONCE /ST 23:59 /RU "runneradmin" /IT /F
+          schtasks /Run /TN "PEBakeryInteractive"
+
+          # 5. 监控 PEBakery 进程退出 (最多等待 12 分钟)
+          Start-Sleep -Seconds 5
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          while ((Get-Process -Name "PEBakery" -ErrorAction SilentlyContinue) -and ($sw.Elapsed.TotalSeconds -lt 720)) {
+            Start-Sleep -Seconds 5
+          }
+
+          if (Get-Process -Name "PEBakery" -ErrorAction SilentlyContinue) {
             Write-Host "[警告] PEBakery 运行超时，正在结束进程..."
-            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            Stop-Process -Name "PEBakery" -Force -ErrorAction SilentlyContinue
           }
+          schtasks /Delete /TN "PEBakeryInteractive" /F | Out-Null
 
-          # 打印构建日志内容与 Workbench 目录
-          Get-ChildItem "$rootDir\Logs" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
-            Write-Host "=== Log: $($_.Name) ==="
-            Get-Content $_.FullName -Tail 30 -ErrorAction SilentlyContinue
+          # 6. 输出 CLI 捕获日志与构建日志
+          if (Test-Path "$rootDir\cli_out.txt") { Get-Content "$rootDir\cli_out.txt" }
+          Get-ChildItem "$rootDir\Logs" -Recurse -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1 | ForEach-Object {
+            Write-Host "=== Last Log: $($_.Name) ==="
+            Get-Content $_.FullName -Tail 50 -ErrorAction SilentlyContinue
           }
-          Get-ChildItem "$rootDir\Workbench" -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object FullName
       
       - name: 6. 执行全量对比：提取增删改替换文件、三大注册表差异报告与增量 .reg
         shell: pwsh
