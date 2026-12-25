@@ -76,10 +76,10 @@ jobs:
             "}"
           ) | Set-Content "PEBakeryCLI\Program.cs" -Encoding UTF8
 
-          # 使用云端自带的 .NET 8 SDK 直接源码编译 (同时兼容目标框架升级)
+          # 统一目标框架为 net8.0-windows 并指定 win-x64 运行时编译输出至 PhoenixPE\Binary
           $coreProj = "PEBakerySrc\PEBakery.Core\PEBakery.Core.csproj"
-          (Get-Content $coreProj) -replace '<TargetFramework>net6\.0-windows</TargetFramework>', '<TargetFramework>net8.0-windows</TargetFramework>' | Set-Content $coreProj
-          dotnet build "PEBakeryCLI\PEBakeryCLI.csproj" -c Release -o "PhoenixPE\Binary"
+          (Get-Content $coreProj) -replace '<TargetFramework>net\d+\.0-windows</TargetFramework>', '<TargetFramework>net8.0-windows</TargetFramework>' | Set-Content $coreProj
+          dotnet build "PEBakeryCLI\PEBakeryCLI.csproj" -c Release -r win-x64 --self-contained false -o "PhoenixPE\Binary"
 
       - name: 2.5 Setup Windows ADK 10.1.26100.9457 Deployment Tools & WinPE
         shell: pwsh
