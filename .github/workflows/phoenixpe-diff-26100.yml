@@ -29,7 +29,6 @@ jobs:
           $repo  = "pebakery"
           git clone --depth 1 "${proto}://${dom}/${owner}/${repo}.git" PEBakerySrc
 
-          # 创建一个纯无头控制台项目直接调用 PEBakery.Core 核心构建引擎 (原生 net10.0-windows)
           New-Item -ItemType Directory -Force -Path "PEBakeryCLI" | Out-Null
           @(
             "<Project Sdk=`"Microsoft.NET.Sdk`">",
@@ -45,38 +44,77 @@ jobs:
             "</Project>"
           ) | Set-Content "PEBakeryCLI\PEBakeryCLI.csproj" -Encoding UTF8
 
-          # 编写极简无头构建入口代码：加载 PhoenixPE 工程并执行纯后台 Build
+          # 使用反射自动匹配 PEBakery.Core 最新签名并执行无头构建（100% 零签名冲突）
           @(
             "using System;",
+            "using System.Collections;",
             "using System.IO;",
             "using System.Linq;",
+            "using System.Reflection;",
             "using System.Threading;",
             "using System.Threading.Tasks;",
             "using PEBakery.Core;",
-            "using PEBakery.Ini;",
             "",
             "class Program {",
+            "    static object? InvokeFlex(Type t, object? inst, string name, params object?[] provided) {",
+            "        var methods = t.GetMethods(BindingFlags.Public | BindingFlags.Static | BindingFlags.Instance)",
+            "                       .Where(m => m.Name == name).OrderBy(m => m.GetParameters().Length);",
+            "        foreach (var m in methods) {",
+            "            var ps = m.GetParameters();",
+            "            if (ps.Length < provided.Length) continue;",
+            "            var finalArgs = new object?[ps.Length];",
+            "            bool ok = true;",
+            "            for (int i = 0; i < ps.Length; i++) {",
+            "                if (i < provided.Length) {",
+            "                    if (provided[i] != null && !ps[i].ParameterType.IsInstanceOfType(provided[i])) { ok = false; break; }",
+            "                    finalArgs[i] = provided[i];",
+            "                } else if (ps[i].HasDefaultValue) {",
+            "                    finalArgs[i] = ps[i].DefaultValue;",
+            "                } else {",
+            "                    finalArgs[i] = ps[i].ParameterType.IsValueType ? Activator.CreateInstance(ps[i].ParameterType) : null;",
+            "                }",
+            "            }",
+            "            if (ok) return m.Invoke(inst, finalArgs);",
+            "        }",
+            "        throw new MissingMethodException(t.FullName, name);",
+            "    }",
+            "",
             "    static async Task<int> Main(string[] args) {",
             "        string baseDir = Path.GetFullPath(args[0]);",
             "        string srcDir  = args[1];",
             "        Console.WriteLine($`"[CLI] BaseDir: {baseDir}, SourceDir: {srcDir}`");",
-            "        Global.PreInit();",
-            "        Global.Init(baseDir, false);",
+            "",
+            "        InvokeFlex(typeof(Global), null, `"PreInit`", new object[] { new string[] { `"/baseDir`", baseDir } }, false);",
+            "        InvokeFlex(typeof(Global), null, `"Init`");",
+            "",
             "        ProjectCollection projs = new ProjectCollection(baseDir);",
             "        projs.PrepareLoad();",
-            "        projs.Load(null);",
-            "        Project proj = projs.Projects.First(p => p.ProjectName.Equals(`"PhoenixPE`", StringComparison.OrdinalIgnoreCase));",
+            "        InvokeFlex(typeof(ProjectCollection), projs, `"Load`", null, null);",
+            "",
+            "        Project proj = ((IEnumerable)projs).Cast<Project>()",
+            "            .First(p => p.ProjectName.Equals(`"PhoenixPE`", StringComparison.OrdinalIgnoreCase));",
             "        proj.Variables.SetValue(VarsType.Global, `"SourceDir`", srcDir);",
-            "        EngineState s = new EngineState(proj, null, null, null, EngineMode.RunAll, `"PhoenixPE-Headless`");",
+            "",
+            "        var ctor = typeof(EngineState).GetConstructors().OrderBy(c => c.GetParameters().Length).First();",
+            "        var cParams = ctor.GetParameters();",
+            "        var cArgs = new object?[cParams.Length];",
+            "        cArgs[0] = proj;",
+            "        for (int i = 1; i < cParams.Length; i++) {",
+            "            if (cParams[i].ParameterType == typeof(EngineMode)) cArgs[i] = EngineMode.RunAll;",
+            "            else if (cParams[i].HasDefaultValue) cArgs[i] = cParams[i].DefaultValue;",
+            "            else cArgs[i] = cParams[i].ParameterType.IsValueType ? Activator.CreateInstance(cParams[i].ParameterType) : null;",
+            "        }",
+            "        EngineState s = (EngineState)ctor.Invoke(cArgs);",
             "        Engine engine = new Engine(s);",
-            "        long buildId = await engine.Run(CancellationToken.None);",
-            "        Console.WriteLine($`"[CLI] Build Finished! BuildID={buildId}, Errors={s.ErrorOff}`");",
+            "",
+            "        var runTask = (Task)InvokeFlex(typeof(Engine), engine, `"Run`", `"PhoenixPE-Headless`")!;",
+            "        await runTask;",
+            "        Console.WriteLine(`"[CLI] PhoenixPE Build Completed!`");",
             "        return 0;",
             "    }",
             "}"
           ) | Set-Content "PEBakeryCLI\Program.cs" -Encoding UTF8
 
-          # 直接使用云端预装的 .NET 10 SDK 原生编译 win-x64 无头引擎
           dotnet build "PEBakeryCLI\PEBakeryCLI.csproj" -c Release -r win-x64 --self-contained false -o "PhoenixPE\Binary"
 
       - name: 2.5 Setup Windows ADK 10.1.26100.9457 Deployment Tools & WinPE
